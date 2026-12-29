@@ -1,0 +1,89 @@
+//! Zero-Trust Service-to-Service TLS 1.3 mTLS policy validator and config builders (`tls >=0.5.0`).
+//!
+//! Enforces strict zero-trust invariants:
+//! - Rejects `insecureSkipVerify == true` unconditionally (fail-closed)
+//! - Enforces `requireClientAuth == true` with verified CA trust bundle
+//! - Validates Ed25519 certificate/key PEM matching prior to listener bind or dial
+//! - Supports optional `X25519MLKEM768` post-quantum hybrid key exchange (enabled by default)
+
+import tls
+
+/// Unified Zero-Trust mTLS policy for microservice servers and outbound clients.
+pub struct MtlsPolicyConfig {
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub trustCaPem: String = ""
+	pub serverName: String = "localhost"
+	pub requireClientAuth: Bool = true
+	pub enablePostQuantum: Bool = true
+	pub insecureSkipVerify: Bool = false
+	pub alpnProtocols: List[String] = ["h2", "http/1.1"]
+}
+
+def MtlsPolicyConfig {
+	/// Strictly validates zero-trust TLS 1.3 mTLS credentials and policy flags (fail-closed).
+	pub fun Validate(self) -> Unit ! ServiceKitError {
+		if self.insecureSkipVerify {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "zero-trust mTLS forbids insecureSkipVerify=true"))
+		}
+		if !self.requireClientAuth {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "zero-trust mTLS policy requires requireClientAuth=true"))
+		}
+		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "mTLS requires both certPem and keyPem"))
+		}
+		if self.trustCaPem.Len() == 0 {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "mTLS requires non-empty trustCaPem bundle"))
+		}
+		// Verify Ed25519 cert/key PEM match & syntax
+		match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, "invalid cert/key PEM: " + e))
+		}
+		// Verify trust CA bundle parses cleanly and contains >= 1 certificate
+		let cas = match tls.ParseX509PemBundle(self.trustCaPem) {
+			.Ok(cs) => cs
+			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, "invalid trustCaPem: " + e))
+		}
+		if cas.Len() == 0 {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "trustCaPem contains no X.509 certificates"))
+		}
+		.Ok(.())
+	}
+
+	/// Builds a validated `tls.TlsServerConfig` enforcing TLS 1.3 mTLS client certificate
+	/// verification and configured post-quantum (`X25519MLKEM768`) policy.
+	pub fun BuildServerConfig(self) -> tls.TlsServerConfig ! ServiceKitError {
+		try self.Validate()
+		var srv = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, e))
+		}
+		srv.requireClientAuth = true
+		srv.clientRootCaPem = self.trustCaPem
+		srv.enablePostQuantum = self.enablePostQuantum
+		srv.alpnProtocols = self.alpnProtocols
+		.Ok(srv)
+	}
+
+	/// Builds a validated `tls.TlsClientConfig` enforcing server certificate verification against
+	/// `trustCaPem`, presenting the service's own mTLS client certificate, and enforcing PQ policy.
+	pub fun BuildClientConfig(self) -> tls.TlsClientConfig ! ServiceKitError {
+		try self.Validate()
+		if self.serverName.Len() == 0 {
+			return .Err(ServiceKitError.New(.TlsPolicyViolation, "mTLS client requires non-empty serverName"))
+		}
+		var cli = tls.TlsClientConfig.Default()
+		cli.serverName = self.serverName
+		cli.insecureSkipVerify = false
+		cli.enablePostQuantum = self.enablePostQuantum
+		cli.alpnProtocols = self.alpnProtocols
+		match cli.AddRootCaPem(self.trustCaPem) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, "AddRootCaPem failed: " + e))
+		}
+		cli.clientCertPem = self.certPem
+		cli.clientKeyPem = self.keyPem
+		.Ok(cli)
+	}
+}

@@ -1,0 +1,76 @@
+//! Unified error types for `service-kit`.
+
+/// Categorized error kinds across `service-kit` subsystems.
+pub enum ServiceKitErrorKind {
+	InvalidConfig
+	InvalidState
+	NotFound
+	NoHealthyInstance
+	RateLimited
+	CircuitOpen
+	BulkheadFull
+	TransientIo
+	NonRetryable
+	TlsPolicyViolation
+	RegistryError
+	TelemetryError
+}
+
+def ServiceKitErrorKind: Eq, ToString {
+	pub fun Eq(self, other: ServiceKitErrorKind) -> Bool {
+		match .(self, other) {
+			.(.InvalidConfig, .InvalidConfig) => true
+			.(.InvalidState, .InvalidState) => true
+			.(.NotFound, .NotFound) => true
+			.(.NoHealthyInstance, .NoHealthyInstance) => true
+			.(.RateLimited, .RateLimited) => true
+			.(.CircuitOpen, .CircuitOpen) => true
+			.(.BulkheadFull, .BulkheadFull) => true
+			.(.TransientIo, .TransientIo) => true
+			.(.NonRetryable, .NonRetryable) => true
+			.(.TlsPolicyViolation, .TlsPolicyViolation) => true
+			.(.RegistryError, .RegistryError) => true
+			.(.TelemetryError, .TelemetryError) => true
+			_ => false
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidState => "invalid_state"
+			.NotFound => "not_found"
+			.NoHealthyInstance => "no_healthy_instance"
+			.RateLimited => "rate_limited"
+			.CircuitOpen => "circuit_open"
+			.BulkheadFull => "bulkhead_full"
+			.TransientIo => "transient_io"
+			.NonRetryable => "non_retryable"
+			.TlsPolicyViolation => "tls_policy_violation"
+			.RegistryError => "registry_error"
+			.TelemetryError => "telemetry_error"
+		}
+	}
+}
+
+/// Structured error returned by all `service-kit` APIs.
+pub struct ServiceKitError {
+	pub kind: ServiceKitErrorKind
+	pub message: String
+}
+
+def ServiceKitError: ToString {
+	pub fun ToString(self) -> String {
+		"service-kit[" + self.kind.ToString() + "]: " + self.message
+	}
+}
+
+def ServiceKitError {
+	pub fun New(kind: ServiceKitErrorKind, message: String) -> ServiceKitError {
+		ServiceKitError{ kind: kind; message: message }
+	}
+
+	pub fun IsRetryable(self) -> Bool {
+		self.kind == .TransientIo || self.kind == .RegistryError
+	}
+}

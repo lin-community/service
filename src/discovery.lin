@@ -1,0 +1,703 @@
+//! Unified `ServiceRegistry` / `ServiceDiscovery` DIP traits, deterministic `MemoryRegistry`,
+//! `NacosRegistryAdapter` (`nacos`), `EtcdRegistryAdapter` (`etcd`), and client-side
+//! load balancing (`RoundRobin`, `LeastInFlight`, `Weighted`) with automatic unhealthy ejection.
+
+import core.atomic
+import etcd
+import nacos
+import std.strings
+import std.sync
+
+/// Service instance descriptor normalized across Nacos, etcd, and in-memory registries.
+pub struct ServiceEndpoint {
+	pub serviceName: String
+	pub instanceId: String
+	pub host: String
+	pub port: I64
+	pub weight: I64 = 100
+	pub healthy: Bool = true
+	pub metadata: Map[String, String] = [:]
+}
+
+def ServiceEndpoint {
+	pub fun Validate(self) -> Unit ! ServiceKitError {
+		if self.serviceName.Len() == 0 || self.host.Len() == 0 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "serviceName and host must be non-empty"))
+		}
+		if self.port < 1 || self.port > 65535 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "endpoint port must be in 1..65535"))
+		}
+		if self.weight < 1 || self.weight > 10000 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "endpoint weight must be in 1..10000"))
+		}
+		.Ok(.())
+	}
+
+	pub fun Address(self) -> String {
+		self.host + ":" + self.port.ToString()
+	}
+
+	pub fun EffectiveId(self) -> String {
+		if self.instanceId.Len() > 0 {
+			self.instanceId
+		} else {
+			self.serviceName + "@" + self.Address()
+		}
+	}
+
+	pub fun Clone(self) -> ServiceEndpoint {
+		let m: Map[String, String] = [:]
+		let ks = self.metadata.Keys()
+		var i: I64 = 0
+		for i < ks.Len() {
+			if let .Some(v) = self.metadata.Get(ks[i]) {
+				m.Set(ks[i], v)
+			}
+			i += 1
+		}
+		ServiceEndpoint{
+			serviceName: self.serviceName
+			instanceId: self.instanceId
+			host: self.host
+			port: self.port
+			weight: self.weight
+			healthy: self.healthy
+			metadata: m
+		}
+	}
+
+	/// Serializes compact pipe-delimited value for etcd KV storage (`host|port|weight|healthy`).
+	pub fun EncodeEtcdValue(self) -> String {
+		self.host + "|" + self.port.ToString() + "|" + self.weight.ToString() + "|" +
+			(if self.healthy { "1" } else { "0" })
+	}
+
+	/// Decodes an etcd KV endpoint payload back into a validated `ServiceEndpoint`.
+	pub fun DecodeEtcdValue(serviceName: String, instanceId: String, raw: String) -> ServiceEndpoint ! ServiceKitError {
+		let parts = raw.Split("|")
+		if parts.Len() < 4 {
+			return .Err(ServiceKitError.New(.RegistryError, "malformed etcd endpoint payload"))
+		}
+		let port = match I64.Parse(parts[1]) {
+			.Some(p) => p
+			.None => return .Err(ServiceKitError.New(.RegistryError, "invalid etcd endpoint port"))
+		}
+		let weight = match I64.Parse(parts[2]) {
+			.Some(w) => w
+			.None => 100
+		}
+		let healthy = parts[3] == "1"
+		let ep = ServiceEndpoint{
+			serviceName: serviceName
+			instanceId: instanceId
+			host: parts[0]
+			port: port
+			weight: if weight >= 1 && weight <= 10000 {
+				weight
+			} else {
+				100
+			}
+			healthy: healthy
+		}
+		try ep.Validate()
+		.Ok(ep)
+	}
+}
+
+/// DIP trait for registering, heartbeating, and deregistering service instances.
+pub trait ServiceRegistry {
+	fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError
+	fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError
+	fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError
+}
+
+/// DIP trait for discovering healthy service instances.
+pub trait ServiceDiscovery {
+	fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError
+}
+
+// --- Deterministic Thread-Safe MemoryRegistry ---
+
+struct MemRegistryInner {
+	services: Map[String, Map[String, ServiceEndpoint]]
+	heartbeats: Map[String, I64]
+}
+
+/// Thread-safe in-memory `ServiceRegistry` + `ServiceDiscovery` for local dev and unit tests.
+pub struct MemoryRegistry {
+	inner: ^sync.RwLock[MemRegistryInner]
+}
+
+def MemoryRegistry {
+	pub fun New() -> MemoryRegistry {
+		MemoryRegistry{
+			inner: box sync.RwLock[MemRegistryInner].New(MemRegistryInner{ services: [:]; heartbeats: [:] })
+		}
+	}
+
+	/// Explicitly flips an instance's health status (simulates active health probe ejection/recovery).
+	pub fun SetHealthy(self, serviceName: String, instanceId: String, healthy: Bool) -> Bool {
+		self.inner.WithWrite((st: ^MemRegistryInner) => {
+			if let .Some(m) = (*st).services.Get(serviceName) {
+				if let .Some(ep0) = m.Get(instanceId) {
+					var ep = ep0.Clone()
+					ep.healthy = healthy
+					m.Set(instanceId, ep)
+					(*st).services.Set(serviceName, m)
+					return true
+				}
+			}
+			false
+		})
+	}
+
+	pub fun HeartbeatCount(self, serviceName: String, instanceId: String) -> I64 {
+		let k = serviceName + "/" + instanceId
+		self.inner.WithRead((st: ^MemRegistryInner) => (*st).heartbeats.GetOr(k, 0))
+	}
+}
+
+def MemoryRegistry: ServiceRegistry {
+	pub fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try ep.Validate()
+		let id = ep.EffectiveId()
+		let cloned = ep.Clone()
+		_ = self.inner.WithWrite((st: ^MemRegistryInner) => {
+			let m = match (*st).services.Get(cloned.serviceName) {
+				.Some(existing) => existing
+				.None => {
+					let nm: Map[String, ServiceEndpoint] = [:]
+					nm
+				}
+			}
+			m.Set(id, cloned)
+			(*st).services.Set(cloned.serviceName, m)
+			0
+		})
+		.Ok(.())
+	}
+
+	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		_ = self.inner.WithWrite((st: ^MemRegistryInner) => {
+			if let .Some(m) = (*st).services.Get(serviceName) {
+				_ = m.Delete(instanceId)
+				(*st).services.Set(serviceName, m)
+			}
+			0
+		})
+		.Ok(.())
+	}
+
+	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let ok = self.inner.WithWrite((st: ^MemRegistryInner) => {
+			if let .Some(m) = (*st).services.Get(serviceName) {
+				if m.Has(instanceId) {
+					let k = serviceName + "/" + instanceId
+					(*st).heartbeats.Set(k, (*st).heartbeats.GetOr(k, 0) + 1)
+					return true
+				}
+			}
+			false
+		})
+		if !ok {
+			return .Err(ServiceKitError.New(.NotFound, "instance not registered: " + instanceId))
+		}
+		.Ok(.())
+	}
+}
+
+def MemoryRegistry: ServiceDiscovery {
+	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
+		let out = self.inner.WithRead((st: ^MemRegistryInner) => {
+			let res: List[ServiceEndpoint] = []
+			if let .Some(m) = (*st).services.Get(serviceName) {
+				let ks = m.Keys()
+				ks.Sort()
+				var i: I64 = 0
+				for i < ks.Len() {
+					if let .Some(ep) = m.Get(ks[i]) {
+						if ep.healthy {
+							res.Push(ep.Clone())
+						}
+					}
+					i += 1
+				}
+			}
+			res
+		})
+		.Ok(out)
+	}
+}
+
+// --- Nacos v2 Registry Adapter (with Background HeartbeatManager) ---
+
+/// Adapter wrapping `nacos.NacosClient` and `nacos.HeartbeatManager` behind unified
+/// `ServiceRegistry` + `ServiceDiscovery` traits.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct NacosRegistryAdapter {
+	client: nacos.NacosClient
+	hbManager: nacos.HeartbeatManager
+	registered: ^sync.RwLock[Map[String, nacos.ServiceInstance]]
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def NacosRegistryAdapter {
+	pub fun New(client: nacos.NacosClient, hbCfg: nacos.HeartbeatConfig) -> NacosRegistryAdapter ! ServiceKitError {
+		let mgr = match nacos.HeartbeatManager.New(hbCfg) {
+			.Ok(m) => m
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		let initMap: Map[String, nacos.ServiceInstance] = [:]
+		.Ok(NacosRegistryAdapter{
+			client: client
+			hbManager: mgr
+			registered: box sync.RwLock[Map[String, nacos.ServiceInstance]].New(initMap)
+		})
+	}
+
+	/// Registers `ep` in Nacos and starts automatic background keepalive heartbeats.
+	pub fun RegisterWithKeepalive(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try self.Register(ep)
+		let cli = self.client
+		let svc = ep.serviceName
+		let inst = nacos.ServiceInstance{
+			ip: ep.host
+			port: ep.port
+			weight: ep.weight as F64
+			healthy: ep.healthy
+			metadata: ep.metadata
+		}
+		match self.hbManager.Start(
+			=> {
+				_ = try cli.Heartbeat(svc, inst)
+				.Ok(.())
+			},
+			=> {
+				_ = try cli.RegisterInstance(svc, inst)
+				.Ok(.())
+			},
+		) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Stop(self) {
+		self.hbManager.Stop()
+		self.client.Close()
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def NacosRegistryAdapter: ServiceRegistry {
+	pub fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try ep.Validate()
+		let inst = nacos.ServiceInstance{
+			ip: ep.host
+			port: ep.port
+			weight: ep.weight as F64
+			healthy: ep.healthy
+			metadata: ep.metadata
+		}
+		match self.client.RegisterInstance(ep.serviceName, inst) {
+			.Ok(_) => {
+				let k = ep.serviceName + "/" + ep.EffectiveId()
+				_ = self.registered.WithWrite((m: ^Map[String, nacos.ServiceInstance]) => {
+					(*m).Set(k, inst)
+					0
+				})
+				.Ok(.())
+			}
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let k = serviceName + "/" + instanceId
+		let maybeInst = self.registered.WithWrite((m: ^Map[String, nacos.ServiceInstance]) => {
+			let cur = (*m).Get(k)
+			_ = (*m).Delete(k)
+			cur
+		})
+		match maybeInst {
+			.Some(inst) => match self.client.DeregisterInstance(serviceName, inst) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "nacos instance not tracked: " + instanceId))
+		}
+	}
+
+	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let k = serviceName + "/" + instanceId
+		let maybeInst = self.registered.WithRead((m: ^Map[String, nacos.ServiceInstance]) => (*m).Get(k))
+		match maybeInst {
+			.Some(inst) => match self.client.Heartbeat(serviceName, inst) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "nacos instance not tracked: " + instanceId))
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def NacosRegistryAdapter: ServiceDiscovery {
+	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
+		let list = match self.client.ListHealthyInstances(serviceName) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let out = List[ServiceEndpoint].WithCapacity(list.Len())
+		var i: I64 = 0
+		for i < list.Len() {
+			let x = list[i]
+			let w = if x.weight >= 1.0 { x.weight as I64 } else { 1 }
+			out.Push(ServiceEndpoint{
+				serviceName: serviceName
+				instanceId: serviceName + "@" + x.Endpoint()
+				host: x.ip
+				port: x.port
+				weight: w
+				healthy: x.healthy
+				metadata: x.metadata
+			})
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+// --- etcd v3 Registry Adapter (Lease-backed KV + Prefix Discovery) ---
+
+/// Adapter wrapping `etcd.EtcdClient` using lease-attached keys `<keyPrefix>/<service>/<id>`
+/// and `PrefixRange` / `WatchPrefix` discovery.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct EtcdRegistryAdapter {
+	client: etcd.EtcdClient
+	keyPrefix: String
+	leaseTtlSecs: I64
+	leases: ^sync.RwLock[Map[String, I64]]
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def EtcdRegistryAdapter {
+	pub fun New(
+		client: etcd.EtcdClient,
+		keyPrefix: String,
+		leaseTtlSecs: I64,
+	) -> EtcdRegistryAdapter ! ServiceKitError {
+		if leaseTtlSecs < 5 || leaseTtlSecs > 3600 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "etcd leaseTtlSecs must be in 5..3600"))
+		}
+		let pfx = if keyPrefix.Len() > 0 {
+			keyPrefix
+		} else {
+			"/services"
+		}
+		let initLeases: Map[String, I64] = [:]
+		.Ok(EtcdRegistryAdapter{
+			client: client
+			keyPrefix: pfx
+			leaseTtlSecs: leaseTtlSecs
+			leases: box sync.RwLock[Map[String, I64]].New(initLeases)
+		})
+	}
+
+	fun KeyFor(self, serviceName: String, instanceId: String) -> String {
+		self.keyPrefix + "/" + serviceName + "/" + instanceId
+	}
+
+	pub fun WatchService(self, serviceName: String) -> etcd.WatchStream ! ServiceKitError {
+		let pfx = self.keyPrefix + "/" + serviceName + "/"
+		match self.client.WatchPrefix(pfx) {
+			.Ok(ws) => .Ok(ws)
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Close(self) {
+		self.client.Close()
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def EtcdRegistryAdapter: ServiceRegistry {
+	pub fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try ep.Validate()
+		let id = ep.EffectiveId()
+		let leaseResp = match self.client.GrantLease(self.leaseTtlSecs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let key = self.KeyFor(ep.serviceName, id)
+		match self.client.PutWithLease(key, ep.EncodeEtcdValue(), leaseResp.id) {
+			.Ok(_) => {
+				_ = self.leases.WithWrite((m: ^Map[String, I64]) => {
+					(*m).Set(key, leaseResp.id)
+					0
+				})
+				.Ok(.())
+			}
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let key = self.KeyFor(serviceName, instanceId)
+		let maybeLease = self.leases.WithWrite((m: ^Map[String, I64]) => {
+			let cur = (*m).Get(key)
+			_ = (*m).Delete(key)
+			cur
+		})
+		if let .Some(lid) = maybeLease {
+			_ = self.client.RevokeLease(lid)
+		}
+		match self.client.Delete(key) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let key = self.KeyFor(serviceName, instanceId)
+		let maybeLease = self.leases.WithRead((m: ^Map[String, I64]) => (*m).Get(key))
+		match maybeLease {
+			.Some(lid) => match self.client.KeepAliveOnce(lid) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "etcd lease not found for: " + key))
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def EtcdRegistryAdapter: ServiceDiscovery {
+	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
+		let pfx = self.keyPrefix + "/" + serviceName + "/"
+		let kvs = match self.client.PrefixRange(pfx) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let out: List[ServiceEndpoint] = []
+		var i: I64 = 0
+		for i < kvs.Len() {
+			let kStr = kvs[i].KeyString()
+			let vStr = kvs[i].ValueString()
+			let instId = if kStr.StartsWith(pfx) {
+				kStr.Slice(pfx.Len(), kStr.Len())
+			} else {
+				kStr
+			}
+			if let .Ok(ep) = ServiceEndpoint.DecodeEtcdValue(serviceName, instId, vStr) {
+				if ep.healthy {
+					out.Push(ep)
+				}
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+// --- Client-Side Load Balancer with Unhealthy Node Ejection ---
+
+/// Client-side load-balancing policy.
+pub enum LoadBalancerPolicy {
+	RoundRobin
+	LeastInFlight
+	Weighted
+}
+
+struct EndpointHealthState {
+	inFlight: I64
+	consecutiveFailures: I64
+	ejectedUntilMs: I64
+}
+
+struct LoadBalancerInner {
+	rrCursor: I64
+	weightedCursor: I64
+	states: Map[String, EndpointHealthState]
+	ejectAfterFailures: I64
+	ejectDurationMs: I64
+}
+
+/// Thread-safe client-side load balancer (`RoundRobin`, `LeastInFlight`, `Weighted`) with
+/// automatic outlier ejection of failing endpoints and automatic recovery after cooldown.
+pub struct ServiceLoadBalancer {
+	pub policy: LoadBalancerPolicy
+	inner: ^sync.RwLock[LoadBalancerInner]
+}
+
+def ServiceLoadBalancer {
+	pub fun New(policy: LoadBalancerPolicy, ejectAfterFailures: I64, ejectDurationMs: I64) -> ServiceLoadBalancer {
+		let thr = if ejectAfterFailures > 0 {
+			ejectAfterFailures
+		} else {
+			3
+		}
+		let dur = if ejectDurationMs > 0 {
+			ejectDurationMs
+		} else {
+			10_000
+		}
+		ServiceLoadBalancer{
+			policy: policy
+			inner: box sync.RwLock[LoadBalancerInner].New(LoadBalancerInner{
+				rrCursor: 0
+				weightedCursor: 0
+				states: [:]
+				ejectAfterFailures: thr
+				ejectDurationMs: dur
+			})
+		}
+	}
+
+	/// Selects the next healthy, non-ejected endpoint from `candidates` at `nowMs` and increments
+	/// its in-flight counter. Caller should call `Release(ep, success, nowMs)` when done.
+	pub fun Select(self, candidates: List[ServiceEndpoint], nowMs: I64) -> ServiceEndpoint ! ServiceKitError {
+		let chosen = self.inner.WithWrite[?ServiceEndpoint]((st: ^LoadBalancerInner) => {
+			let eligible: List[ServiceEndpoint] = []
+			var i: I64 = 0
+			for i < candidates.Len() {
+				let c = candidates[i]
+				if c.healthy {
+					let id = c.EffectiveId()
+					let ejected = match (*st).states.Get(id) {
+						.Some(hs) => hs.ejectedUntilMs > nowMs
+						.None => false
+					}
+					if !ejected {
+						eligible.Push(c)
+					}
+				}
+				i += 1
+			}
+			if eligible.Len() == 0 {
+				return Option[ServiceEndpoint].None
+			}
+			let pick = match self.policy {
+				.RoundRobin => {
+					let idx = (*st).rrCursor % eligible.Len()
+					(*st).rrCursor += 1
+					eligible[idx]
+				}
+				.LeastInFlight => {
+					var bestIdx: I64 = 0
+					var bestLoad: I64 = 9223372036854775807
+					var j: I64 = 0
+					for j < eligible.Len() {
+						let id = eligible[j].EffectiveId()
+						let curLoad = match (*st).states.Get(id) {
+							.Some(hs) => hs.inFlight
+							.None => 0
+						}
+						if curLoad < bestLoad {
+							bestLoad = curLoad
+							bestIdx = j
+						}
+						j += 1
+					}
+					eligible[bestIdx]
+				}
+				.Weighted => {
+					var totalW: I64 = 0
+					var j: I64 = 0
+					for j < eligible.Len() {
+						totalW += if eligible[j].weight > 0 {
+							eligible[j].weight
+						} else {
+							1
+						}
+						j += 1
+					}
+					let slot = (*st).weightedCursor % totalW
+					(*st).weightedCursor += 1
+					var acc: I64 = 0
+					var chosenIdx: I64 = 0
+					var k: I64 = 0
+					for k < eligible.Len() {
+						acc += if eligible[k].weight > 0 {
+							eligible[k].weight
+						} else {
+							1
+						}
+						if slot < acc {
+							chosenIdx = k
+							break
+						}
+						k += 1
+					}
+					eligible[chosenIdx]
+				}
+			}
+			let pid = pick.EffectiveId()
+			let curSt = match (*st).states.Get(pid) {
+				.Some(hs) => hs
+				.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+			}
+			(*st).states.Set(pid, EndpointHealthState{
+				inFlight: curSt.inFlight + 1
+				consecutiveFailures: curSt.consecutiveFailures
+				ejectedUntilMs: curSt.ejectedUntilMs
+			})
+			Option[ServiceEndpoint].Some(pick.Clone())
+		})
+		match chosen {
+			.Some(ep) => .Ok(ep)
+			.None => .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+		}
+	}
+
+	/// Releases an in-flight call on `ep`, resetting failure streak on success or ejecting `ep`
+	/// when consecutive failures reach `ejectAfterFailures`.
+	pub fun Release(self, ep: ServiceEndpoint, success: Bool, nowMs: I64) {
+		let pid = ep.EffectiveId()
+		_ = self.inner.WithWrite((st: ^LoadBalancerInner) => {
+			let cur = match (*st).states.Get(pid) {
+				.Some(hs) => hs
+				.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+			}
+			let nextInFlight = if cur.inFlight > 0 {
+				cur.inFlight - 1
+			} else {
+				0
+			}
+			if success {
+				(*st).states.Set(
+					pid,
+					EndpointHealthState{ inFlight: nextInFlight; consecutiveFailures: 0; ejectedUntilMs: 0 },
+				)
+			} else {
+				let fails = cur.consecutiveFailures + 1
+				let ejectUntil = if fails >= (*st).ejectAfterFailures {
+					nowMs + (*st).ejectDurationMs
+				} else {
+					cur.ejectedUntilMs
+				}
+				(*st).states.Set(pid, EndpointHealthState{
+					inFlight: nextInFlight
+					consecutiveFailures: fails
+					ejectedUntilMs: ejectUntil
+				})
+			}
+			0
+		})
+	}
+
+	pub fun IsEjected(self, instanceId: String, nowMs: I64) -> Bool {
+		self.inner.WithRead((st: ^LoadBalancerInner) => {
+			match (*st).states.Get(instanceId) {
+				.Some(hs) => hs.ejectedUntilMs > nowMs
+				.None => false
+			}
+		})
+	}
+}
+
+/// Convenience atomic counter helper for unique test/runtime IDs.
+pub fun NextSequenceId(counter: ^atomic.I64) -> I64 {
+	(*counter).FetchAdd(1) + 1
+}

@@ -1,0 +1,626 @@
+//! Comprehensive unit, adversarial, concurrency (`--race`), and real loopback mTLS E2E tests
+//! for `service-kit`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import otel
+import resilience
+import std.net
+import std.strings
+import std.testing
+import tls
+
+@Test
+pub fun TestChassisLayeredConfigProdFailClosedAndLifoDrain(t: ^testing.Test) {
+	// 1. 4-layer config precedence: Defaults < TOML < Env < Overrides + secret redaction
+	let tomlSrc = """
+		[service]
+		name = "orders-svc"
+		env = "dev"
+		port = 8081
+		[auth]
+		secret = "super-top-secret-key"
+		"""
+	let envMap: Map[String, String] = [:]
+	envMap.Set("SVC_SERVICE__PORT", "9090")
+	let overrides: Map[String, String] = [:]
+	overrides.Set("service.version", "1.2.3")
+
+	let cfg = match LoadChassisConfig(tomlSrc, "SVC_", envMap, overrides) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("LoadChassisConfig dev failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cfg.serviceName, "orders-svc")
+	t.Equal(cfg.bindPort, 9090)
+	t.Equal(cfg.serviceVersion, "1.2.3")
+	t.Assert(!cfg.redactedSummary.Contains("super-top-secret-key"), "secret must be redacted in summary")
+
+	// 2. Prod fail-closed: missing mTLS credentials or debug flag MUST be rejected!
+	let prodEnv: Map[String, String] = [:]
+	prodEnv.Set("SVC_SERVICE__ENV", "prod")
+	t.Assert(LoadChassisConfig(tomlSrc, "SVC_", prodEnv, [:]).IsErr(), "prod without mTLS must fail-closed")
+
+	let prodBadDebug = ChassisConfig{
+		serviceName: "orders-svc"
+		serviceVersion: "1.0.0"
+		environment: "prod"
+		bindHost: "0.0.0.0"
+		bindPort: 8443
+		drainTimeoutMs: 5000
+		requireMtls: true
+		tlsCertPem: "cert"
+		tlsKeyPem: "key"
+		tlsClientCaPem: "ca"
+		allowInsecureDebug: true
+		redactedSummary: ""
+	}
+	t.Assert(prodBadDebug.Validate().IsErr(), "prod with allowInsecureDebug must fail-closed")
+
+	// 3. Lifecycle state machine + LIFO drain hooks + /healthz & /readyz responses
+	let chassis = match ServiceChassis.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(chassis.State().ToString(), "starting")
+	t.Equal(BuildHealthzResponse(chassis).statusCode, 200)
+	t.Equal(BuildReadyzResponse(chassis).statusCode, 503)
+
+	let order = box List[String].New()
+	t.Assert(chassis.RegisterDrainHook("db-pool") { =>
+		(*order).Push("db-pool")
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("nacos-dereg") { =>
+		(*order).Push("nacos-dereg")
+		.Ok(.())
+	}.IsOk())
+
+	t.Assert(chassis.MarkReady().IsOk())
+	t.Equal(chassis.State().ToString(), "ready")
+	t.Equal(BuildReadyzResponse(chassis).statusCode, 200)
+	t.Assert(chassis.MarkReady().IsErr(), "double MarkReady must fail")
+
+	t.Assert(chassis.BeginDrain().IsOk())
+	t.Equal(BuildReadyzResponse(chassis).statusCode, 503)
+
+	let errs = chassis.Shutdown()
+	t.Equal(errs.Len(), 0)
+	t.Equal(chassis.State().ToString(), "stopped")
+	t.Equal(BuildHealthzResponse(chassis).statusCode, 503)
+	t.Equal((*order).Len(), 2)
+	// LIFO execution order: nacos-dereg runs BEFORE db-pool!
+	t.Equal((*order)[0], "nacos-dereg")
+	t.Equal((*order)[1], "db-pool")
+}
+
+@Test
+pub fun TestDiscoveryRegistryHeartbeatLoadBalancersAndEjection(t: ^testing.Test) {
+	let reg = MemoryRegistry.New()
+	let ep1 = ServiceEndpoint{
+		serviceName: "pay"
+		instanceId: "pay-1"
+		host: "10.0.0.1"
+		port: 8080
+		weight: 1
+	}
+	let ep2 = ServiceEndpoint{
+		serviceName: "pay"
+		instanceId: "pay-2"
+		host: "10.0.0.2"
+		port: 8080
+		weight: 3
+	}
+	let ep3 = ServiceEndpoint{
+		serviceName: "pay"
+		instanceId: "pay-3"
+		host: "10.0.0.3"
+		port: 8080
+		weight: 1
+		healthy: false
+	}
+
+	t.Assert(reg.Register(ep1).IsOk())
+	t.Assert(reg.Register(ep2).IsOk())
+	t.Assert(reg.Register(ep3).IsOk())
+	t.Assert(reg.Heartbeat("pay", "pay-1").IsOk())
+	t.Equal(reg.HeartbeatCount("pay", "pay-1"), 1)
+	t.Assert(reg.Heartbeat("pay", "missing").IsErr())
+
+	// Etcd KV value roundtrip
+	let enc = ep2.EncodeEtcdValue()
+	match ServiceEndpoint.DecodeEtcdValue("pay", "pay-2", enc) {
+		.Ok(dec) => {
+			t.Equal(dec.host, "10.0.0.2")
+			t.Equal(dec.port, 8080)
+			t.Equal(dec.weight, 3)
+			t.Assert(dec.healthy)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(ServiceEndpoint.DecodeEtcdValue("pay", "bad", "malformed").IsErr())
+
+	// DiscoverHealthy filters out unhealthy ep3
+	let healthy = match reg.DiscoverHealthy("pay") {
+		.Ok(xs) => xs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(healthy.Len(), 2)
+
+	// RoundRobin alternates pay-1 and pay-2
+	let rr = ServiceLoadBalancer.New(.RoundRobin, 2, 5000)
+	let s1 = match rr.Select(healthy, 1000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s2 = match rr.Select(healthy, 1000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(s1.instanceId != s2.instanceId, "RoundRobin distributes across instances")
+
+	// Eject pay-1 after 2 consecutive failures -> only pay-2 selected until cooldown expires!
+	rr.Release(s1, false, 1000)
+	rr.Release(s1, false, 1001)
+	t.Assert(rr.IsEjected(s1.instanceId, 2000), "failing node ejected during cooldown")
+	let s3 = match rr.Select(healthy, 2000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(s3.instanceId, s2.instanceId)
+	rr.Release(s3, true, 2001)
+	rr.Release(s2, true, 2001)
+	// After 5000ms cooldown (now=7000), pay-1 is eligible again!
+	t.Assert(!rr.IsEjected(s1.instanceId, 7000))
+
+	// LeastInFlight picks node with fewer active calls
+	let lif = ServiceLoadBalancer.New(.LeastInFlight, 3, 5000)
+	let a1 = match lif.Select(healthy, 1000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let a2 = match lif.Select(healthy, 1000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(a1.instanceId != a2.instanceId, "LeastInFlight avoids busy node")
+	lif.Release(a1, true, 1001)
+	lif.Release(a2, true, 1001)
+
+	// Weighted (1 vs 3) picks pay-2 three out of four times
+	let wlb = ServiceLoadBalancer.New(.Weighted, 3, 5000)
+	var p2Hits: I64 = 0
+	var wi: I64 = 0
+	for wi < 4 {
+		if let .Ok(p) = wlb.Select(healthy, 1000) {
+			if p.instanceId == "pay-2" {
+				p2Hits += 1
+			}
+			wlb.Release(p, true, 1001)
+		}
+		wi += 1
+	}
+	t.Equal(p2Hits, 3)
+
+	// Deregister all -> NoHealthyInstance
+	t.Assert(reg.Deregister("pay", "pay-1").IsOk())
+	t.Assert(reg.Deregister("pay", "pay-2").IsOk())
+	let empty = match reg.DiscoverHealthy("pay") {
+		.Ok(xs) => xs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(rr.Select(empty, 8000).IsErr())
+}
+
+@Test
+pub fun TestResilientCallerBreakerRateLimitAndNonIdempotentSafety(t: ^testing.Test) {
+	let brkOpts = resilience.BreakerOptions{
+		failureThreshold: 3
+		openDurationMs: 5000
+		halfOpenMaxProbes: 1
+		successThreshold: 1
+	}
+	let retryPol = match resilience.RetryPolicy.Fixed(1, 3) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let cfg = ResilientCallConfig{
+		breaker: brkOpts
+		retry: retryPol
+		ratePerSec: 100.0
+		rateBurst: 10.0
+		maxConcurrent: 4
+		sleepBetweenRetries: false
+	}
+	let caller = match ResilientCaller.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. SafeIdempotent retries transient IO and succeeds on attempt 3
+	let safeCalls = box atomic.I64.New(0)
+	let okVal = match caller.ExecuteAt[String](.SafeIdempotent, 1000, => {
+		let n = (*safeCalls).FetchAdd(1) + 1
+		if n < 3 {
+			return .Err(ServiceKitError.New(.TransientIo, "temporary reset"))
+		}
+		.Ok("recovered-ok")
+	}) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("SafeIdempotent should recover: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(okVal, "recovered-ok")
+	t.Equal((*safeCalls).Load(), 3)
+
+	// 2. NonIdempotent MUST NEVER retry even on TransientIo (prevents write-amplification storm!)
+	let mutCalls = box atomic.I64.New(0)
+	let mutRes = caller.ExecuteAt[String](.NonIdempotent, 2000) { =>
+		_ = (*mutCalls).FetchAdd(1)
+		.Err(ServiceKitError.New(.TransientIo, "timeout after charge"))
+	}
+	t.Assert(mutRes.IsErr())
+	t.Equal((*mutCalls).Load(), 1, "NonIdempotent call MUST execute at most once!")
+
+	// 3. Two more failures trip CircuitBreaker (failureThreshold = 3) -> next call rejected with CircuitOpen!
+	_ = caller.ExecuteAt[String](.NonIdempotent, 2010, => .Err(ServiceKitError.New(.TransientIo, "fail2")))
+	_ = caller.ExecuteAt[String](.NonIdempotent, 2020, => .Err(ServiceKitError.New(.TransientIo, "fail3")))
+	match caller.ExecuteAt[String](.SafeIdempotent, 2030, => .Ok("should-not-run")) {
+		.Err(e) => t.Assert(e.kind == .CircuitOpen, "breaker must be open")
+		.Ok(_) => t.Fail("expected CircuitOpen error")
+	}
+
+	// 4. After openTimeoutMs (5000ms), half-open probe succeeds and closes breaker!
+	match caller.ExecuteAt[String](.SafeIdempotent, 7500, => .Ok("half-open-ok")) {
+		.Ok(v) => t.Equal(v, "half-open-ok")
+		.Err(e) => t.Fail("half-open probe failed: " + e.ToString())
+	}
+
+	// 5. Rate limiter rejects burst overflow cleanly
+	let tightCfg = ResilientCallConfig{
+		breaker: brkOpts
+		retry: retryPol
+		ratePerSec: 1.0
+		rateBurst: 1.0
+		maxConcurrent: 2
+		sleepBetweenRetries: false
+	}
+	let tight = match ResilientCaller.New(tightCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(tight.ExecuteAt[I64](.SafeIdempotent, 1000, => .Ok(1)).IsOk())
+	match tight.ExecuteAt[I64](.SafeIdempotent, 1000, => .Ok(2)) {
+		.Err(e) => t.Assert(e.kind == .RateLimited, "second immediate burst call must be rate limited")
+		.Ok(_) => t.Fail("expected RateLimited")
+	}
+
+	// 6. Bounded smart-socket ReadBuffer helper validates limits
+	t.Assert(ResilientCaller.NewBoundedSocketReadBuffer(4096).IsOk())
+	t.Assert(ResilientCaller.NewBoundedSocketReadBuffer(16).IsErr())
+}
+
+@Test
+pub fun TestTelemetryW3cTraceparentPropagationAndGoldenSignals(t: ^testing.Test) {
+	let exp = otel.MemorySpanExporter.New()
+	let tel = match ServiceTelemetry.New("billing-svc", "0.1.0", .Some(exp)) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Cross-hop W3C traceparent extraction -> child span -> outbound injection
+	let inbound: Map[String, String] = [:]
+	let origTraceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+	let origParentSpan = "00f067aa0ba902b7"
+	inbound.Set("traceparent", "00-" + origTraceId + "-" + origParentSpan + "-01")
+
+	let sp = tel.StartServerSpanFromHeaders("POST /v1/charge", inbound, "Charge")
+	let outbound: Map[String, String] = [:]
+	tel.InjectSpanHeaders(sp, outbound)
+	sp.End()
+
+	let outTp = outbound.GetOr("traceparent", "")
+	t.Assert(outTp.StartsWith("00-" + origTraceId + "-"), "traceId preserved across hop: " + outTp)
+	t.Assert(!outTp.Contains(origParentSpan), "child span minted fresh spanId")
+
+	let spans = exp.Spans()
+	t.Equal(spans.Len(), 1)
+	let otlpJson = tel.ExportSpansJson(spans)
+	t.Assert(otlpJson.Contains("billing-svc") && otlpJson.Contains("POST /v1/charge"))
+
+	// 2. Low-cardinality Golden Signals Prometheus metrics
+	tel.RecordRequest(12.5, false)
+	tel.RecordRequest(48.0, true)
+	tel.SetHealthyInstances(3)
+	tel.mtlsHandshakesTotal.Inc()
+
+	let resp = BuildMetricsResponse(tel)
+	t.Equal(resp.statusCode, 200)
+	t.Assert(resp.body.Contains("service_requests_total 2"))
+	t.Assert(resp.body.Contains("service_errors_total 1"))
+	t.Assert(resp.body.Contains("service_request_duration_seconds_count 2"))
+	t.Assert(resp.body.Contains("service_registry_healthy_instances 3"))
+	t.Assert(resp.body.Contains("service_mtls_handshakes_total 1"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestZeroTrustMtlsPolicyAndLiveLoopbackHandshake(t: ^testing.Test) {
+	// 1. Build a shared Mesh CA signing both Service A (server) and Service B (client) Ed25519 certs
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("CA keygen: " + e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"ServiceKit Mesh Root CA",
+		caKp.publicKey,
+		"ServiceKit Mesh Root CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("CA cert: " + e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let srvKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("srv keygen: " + e)
+			return
+		}
+	}
+	let srvDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"ServiceKit Mesh Root CA",
+		srvKp.publicKey,
+		"localhost",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["localhost"],
+		["127.0.0.1"],
+		1,
+		true,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("srv cert: " + e)
+			return
+		}
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvDer)
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("srv key pem: " + e)
+			return
+		}
+	}
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("cli keygen: " + e)
+			return
+		}
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"ServiceKit Mesh Root CA",
+		cliKp.publicKey,
+		"orders-caller",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["orders-caller"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("cli cert: " + e)
+			return
+		}
+	}
+	let cliCertPem = tls.EncodePemBlock("CERTIFICATE", cliDer)
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("cli key pem: " + e)
+			return
+		}
+	}
+
+	// 2. Policy fail-closed checks: insecureSkipVerify, requireClientAuth=false, missing CA
+	let badSkip = MtlsPolicyConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		trustCaPem: caPem
+		insecureSkipVerify: true
+	}
+	t.Assert(badSkip.Validate().IsErr(), "insecureSkipVerify=true MUST be rejected")
+
+	let badNoClient = MtlsPolicyConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		trustCaPem: caPem
+		requireClientAuth: false
+	}
+	t.Assert(badNoClient.Validate().IsErr(), "requireClientAuth=false MUST be rejected")
+
+	let badNoCa = MtlsPolicyConfig{ certPem: srvCertPem; keyPem: srvKeyPem; trustCaPem: "" }
+	t.Assert(badNoCa.Validate().IsErr(), "missing trustCaPem MUST be rejected")
+
+	// 3. Build validated PQ-hybrid (X25519MLKEM768) TLS 1.3 mTLS server & client configs
+	let srvPolicy = MtlsPolicyConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		trustCaPem: caPem
+		enablePostQuantum: true
+	}
+	let srvTlsCfg = match srvPolicy.BuildServerConfig() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("BuildServerConfig: " + e.ToString())
+			return
+		}
+	}
+
+	let cliPolicy = MtlsPolicyConfig{
+		certPem: cliCertPem
+		keyPem: cliKeyPem
+		trustCaPem: caPem
+		serverName: "localhost"
+		enablePostQuantum: true
+	}
+	let cliTlsCfg = match cliPolicy.BuildClientConfig() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("BuildClientConfig: " + e.ToString())
+			return
+		}
+	}
+
+	// 4. Launch real TCP mTLS echo server (2 accepts: 1 rejected client without cert, 1 valid mTLS peer)
+	let sa = match net.SocketAddr.Parse("127.0.0.1:0") {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+	var ln = match net.TcpListener.Listen(sa) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen: " + e.ToString())
+			return
+		}
+	}
+	let port = ln.Port() as I64
+	defer ln.Close()
+
+	let srvTask = spawn {
+		var accepted: I64 = 0
+		for accepted < 2 {
+			match ln.Accept() {
+				.Ok(tcp) => {
+					accepted += 1
+					match tls.TlsServer.Accept(tcp, srvTlsCfg) {
+						.Ok(s0) => {
+							var s = s0
+							defer s.Close()
+							if let .Ok(req) = s.Read(1024) {
+								_ = s.WriteAll(req)
+							}
+						}
+						.Err(_) => {
+							var raw = tcp
+							raw.Close()
+						}
+					}
+				}
+				.Err(_) => break
+			}
+		}
+	}
+
+	// 4a. Unauthenticated client (missing client cert) MUST fail mTLS!
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(caPem).IsOk())
+	match tls.TlsClient.Connect("127.0.0.1", port, noCertCli) {
+		.Ok(bad0) => {
+			var bs = bad0
+			defer bs.Close()
+			let p = List[U8].New()
+			p.AppendSlice("ping".Bytes())
+			_ = bs.WriteAll(p)
+			let r = bs.Read(64)
+			let rejected = match r {
+				.Err(_) => true
+				.Ok(b) => b.Len() == 0
+			}
+			t.Assert(rejected, "client without mTLS cert must be rejected by server")
+		}
+		.Err(_) => {}
+	}
+
+	// 4b. Valid CA-signed mTLS client succeeds with PQ-hybrid TLS 1.3 and roundtrips encrypted payload!
+	var goodStream = match tls.TlsClient.Connect("127.0.0.1", port, cliTlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("valid mTLS connect failed: " + e)
+			return
+		}
+	}
+	defer goodStream.Close()
+	let msg = List[U8].New()
+	msg.AppendSlice("zero-trust-mesh-ok".Bytes())
+	t.Assert(goodStream.WriteAll(msg).IsOk())
+	match goodStream.Read(128) {
+		.Ok(echo) => t.Equal(String.FromBytes(echo.AsSlice()), "zero-trust-mesh-ok")
+		.Err(e) => t.Fail("mTLS read failed: " + e)
+	}
+	_ = srvTask.Join()
+}

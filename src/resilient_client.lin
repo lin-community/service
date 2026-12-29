@@ -1,0 +1,302 @@
+//! Unified outbound governance pipeline combining `resilience` (`CircuitBreaker`, `TokenBucket`
+//! rate limiter, bounded `RetryPolicy` with FullJitter, and `Bulkhead`) with strict idempotency
+//! classification (retrying ONLY safe/idempotent operations to prevent write-amplification storms).
+//!
+//! Seamlessly wraps HTTP, `grpc`, and `smart-socket` outbound calls.
+
+import grpc
+import otel
+import resilience
+import smart_socket
+import std.rand
+import std.sync
+import std.time
+
+/// Idempotency classification governing whether an outbound call may ever be retried.
+pub enum IdempotencyClass {
+	/// Safe read or idempotent write (e.g., GET, PUT with idempotency key, gRPC lookup) — retryable.
+	SafeIdempotent
+	/// Non-idempotent mutation (e.g., POST create payment/order) — NEVER automatically retried!
+	NonIdempotent
+}
+
+def IdempotencyClass: Eq {
+	pub fun Eq(self, other: IdempotencyClass) -> Bool {
+		match .(self, other) {
+			.(.SafeIdempotent, .SafeIdempotent) => true
+			.(.NonIdempotent, .NonIdempotent) => true
+			_ => false
+		}
+	}
+}
+
+/// Configuration for `ResilientCaller`.
+pub struct ResilientCallConfig {
+	pub breaker: resilience.BreakerOptions = resilience.BreakerOptions.Default()
+	pub retry: resilience.RetryPolicy = resilience.RetryPolicy.Default()
+	pub ratePerSec: F64 = 1000.0
+	pub rateBurst: F64 = 200.0
+	pub maxConcurrent: I64 = 128
+	pub sleepBetweenRetries: Bool = true
+}
+
+def ResilientCallConfig {
+	pub fun Default() -> ResilientCallConfig {
+		ResilientCallConfig{}
+	}
+
+	pub fun Validate(self) -> Unit ! ServiceKitError {
+		match self.breaker.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		match self.retry.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		if self.maxConcurrent < 1 || self.maxConcurrent > 65536 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "maxConcurrent must be in 1..65536"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Snapshot of governance counters for diagnostics and assertions.
+pub struct CallerStats {
+	pub totalAttempts: I64
+	pub retriesExecuted: I64
+	pub rateLimited: I64
+	pub circuitRejected: I64
+	pub bulkheadRejected: I64
+	pub succeeded: I64
+	pub failed: I64
+}
+
+struct CallerState {
+	bucket: resilience.TokenBucket
+	rng: rand.Rng
+	stats: CallerStats
+}
+
+/// Thread-safe outbound governance caller wrapping any HTTP, `grpc`, or `smart-socket` operation
+/// with rate limiting, circuit breaking, bulkhead concurrency cap, and idempotency-safe retry.
+pub struct ResilientCaller {
+	pub config: ResilientCallConfig
+	breaker: resilience.CircuitBreaker
+	bulkhead: resilience.Bulkhead
+	state: ^sync.RwLock[CallerState]
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun SleepRetryMs(ms: I64) {
+	if ms > 0 {
+		time.SleepMillis(ms)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun SleepRetryMs(ms: I64) {
+	if ms < 0 {
+		return
+	}
+}
+
+def ResilientCaller {
+	pub fun New(cfg: ResilientCallConfig) -> ResilientCaller ! ServiceKitError {
+		try cfg.Validate()
+		let brk = match resilience.CircuitBreaker.New(cfg.breaker) {
+			.Ok(b) => b
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		let bkt = match resilience.TokenBucket.New(cfg.ratePerSec, cfg.rateBurst) {
+			.Ok(tb) => tb
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		let bh = match resilience.Bulkhead.New(cfg.maxConcurrent) {
+			.Ok(h) => h
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		.Ok(ResilientCaller{
+			config: cfg
+			breaker: brk
+			bulkhead: bh
+			state: box sync.RwLock[CallerState].New(CallerState{
+				bucket: bkt
+				rng: rand.Rng.New()
+				stats: CallerStats{
+					totalAttempts: 0
+					retriesExecuted: 0
+					rateLimited: 0
+					circuitRejected: 0
+					bulkheadRejected: 0
+					succeeded: 0
+					failed: 0
+				}
+			})
+		})
+	}
+
+	pub fun BreakerStateAt(self, nowMs: I64) -> resilience.BreakerState {
+		self.breaker.StateAt(nowMs)
+	}
+
+	pub fun Stats(self) -> CallerStats {
+		self.state.WithRead((st: ^CallerState) => (*st).stats)
+	}
+
+	/// Executes `op` under rate limit -> circuit breaker -> bulkhead -> bounded idempotent retry.
+	/// Calls with `idempotency == .NonIdempotent` are executed AT MOST ONCE (zero automatic retries).
+	pub fun ExecuteAt[T](
+		self,
+		idempotency: IdempotencyClass,
+		nowMs: I64,
+		op: () -> T ! ServiceKitError,
+	) -> T ! ServiceKitError {
+		// 1. Token bucket rate limiting gate
+		let allowedRate = self.state.WithWrite((st: ^CallerState) => {
+			var b = (*st).bucket
+			let ok = match b.AllowAt(1.0, nowMs) {
+				.Ok(v) => v
+				.Err(_) => false
+			}
+			(*st).bucket = b
+			if !ok {
+				(*st).stats.rateLimited += 1
+			}
+			ok
+		})
+		if !allowedRate {
+			return .Err(ServiceKitError.New(.RateLimited, "outbound rate limit exceeded"))
+		}
+
+		// 2. Bulkhead concurrency limit gate
+		if !self.bulkhead.TryAcquire() {
+			_ = self.state.WithWrite((st: ^CallerState) => {
+				(*st).stats.bulkheadRejected += 1
+				0
+			})
+			return .Err(ServiceKitError.New(.BulkheadFull, "outbound concurrency bulkhead full"))
+		}
+		defer self.bulkhead.Release()
+
+		let maxAttempts = if idempotency == .SafeIdempotent {
+			self.config.retry.maxAttempts
+		} else {
+			1
+		}
+
+		var attempt: I64 = 1
+		var elapsedMs: I64 = 0
+		var lastErr = ServiceKitError.New(.TransientIo, "no attempt executed")
+
+		for attempt <= maxAttempts {
+			let curNow = nowMs + elapsedMs
+			// 3. Circuit breaker gate before each attempt
+			if !self.breaker.AllowAt(curNow) {
+				_ = self.state.WithWrite((st: ^CallerState) => {
+					(*st).stats.circuitRejected += 1
+					0
+				})
+				return .Err(ServiceKitError.New(.CircuitOpen, "outbound circuit breaker is open"))
+			}
+
+			_ = self.state.WithWrite((st: ^CallerState) => {
+				(*st).stats.totalAttempts += 1
+				if attempt > 1 {
+					(*st).stats.retriesExecuted += 1
+				}
+				0
+			})
+
+			match op() {
+				.Ok(val) => {
+					self.breaker.RecordSuccessAt(curNow)
+					_ = self.state.WithWrite((st: ^CallerState) => {
+						(*st).stats.succeeded += 1
+						0
+					})
+					return .Ok(val)
+				}
+				.Err(err) => {
+					self.breaker.RecordFailureAt(curNow)
+					lastErr = err
+					let canRetry = idempotency == .SafeIdempotent && err.IsRetryable() && attempt < maxAttempts
+					if !canRetry {
+						_ = self.state.WithWrite((st: ^CallerState) => {
+							(*st).stats.failed += 1
+							0
+						})
+						return .Err(err)
+					}
+					let maybeDelay = self.state.WithWrite[?I64]((st: ^CallerState) => {
+						var r = (*st).rng
+						let d = self.config.retry.NextDelayMsWithin(attempt, elapsedMs, var r)
+						(*st).rng = r
+						d
+					})
+					match maybeDelay {
+						.Some(delayMs) => {
+							if self.config.sleepBetweenRetries && delayMs > 0 {
+								SleepRetryMs(delayMs)
+							}
+							elapsedMs += delayMs
+						}
+						.None => {
+							_ = self.state.WithWrite((st: ^CallerState) => {
+								(*st).stats.failed += 1
+								0
+							})
+							return .Err(err)
+						}
+					}
+				}
+			}
+			attempt += 1
+		}
+
+		_ = self.state.WithWrite((st: ^CallerState) => {
+			(*st).stats.failed += 1
+			0
+		})
+		.Err(lastErr)
+	}
+
+	/// Convenience helper wrapping a `grpc.GrpcClient.Unary` call with W3C `traceparent`
+	/// propagation and resilient governance.
+	@When(BuildTarget.HAS_NET)
+	pub fun CallGrpcUnary(
+		self,
+		client: grpc.GrpcClient,
+		method: String,
+		payload: List[U8],
+		spanCtx: otel.SpanContext,
+		idempotency: IdempotencyClass,
+	) -> List[U8] ! ServiceKitError {
+		var md = grpc.Metadata.New()
+		if spanCtx.IsValid() {
+			md.Set("traceparent", otel.FormatTraceparent(spanCtx))
+		}
+		let nowMs = resilience.MonotonicNowMs()
+		self.ExecuteAt[List[U8]](idempotency, nowMs) { =>
+			var cli = client
+			match cli.Unary(method, payload, md) {
+				.Ok(resp) => .Ok(resp.payload)
+				.Err(ge) => {
+					let kind = match ge.status {
+						.Unavailable | .DeadlineExceeded | .ResourceExhausted => ServiceKitErrorKind.TransientIo
+						_ => ServiceKitErrorKind.NonRetryable
+					}
+					.Err(ServiceKitError.New(kind, ge.message))
+				}
+			}
+		}
+	}
+
+	/// Validates a bounded `smart_socket.ReadBuffer` frame ceiling before framing RPC payloads.
+	pub fun NewBoundedSocketReadBuffer(maxFrameBytes: I64) -> smart_socket.ReadBuffer ! ServiceKitError {
+		if maxFrameBytes < 64 || maxFrameBytes > 16 * 1024 * 1024 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "smart-socket maxFrameBytes must be in 64..16MiB"))
+		}
+		.Ok(smart_socket.ReadBuffer.WithMaxBytes(maxFrameBytes))
+	}
+}

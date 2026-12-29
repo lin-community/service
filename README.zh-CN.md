@@ -1,0 +1,24 @@
+# service-kit
+
+[English README](README.md) · [微服务开发者接入指南](docs/MICROSERVICES_GUIDE.zh-CN.md)
+
+**纯 Lin 统一微服务运行时大动脉底座**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
+
+## 核心模块
+
+| 模块 | 文件 | 核心能力 |
+| :--- | :--- | :--- |
+| **生命周期与分层配置** | `src/chassis.lin` | `ServiceChassis` 状态机（`Starting -> Ready -> Draining -> Stopped`）、4 层配置加载校验（`Defaults < TOML < Env < Overrides`、敏感脱敏、`prod` 强制 fail-closed）、LIFO 优雅排空钩子。 |
+| **注册发现与负载均衡** | `src/discovery.lin` | 统一 `ServiceRegistry` / `ServiceDiscovery` DIP Trait、`NacosRegistryAdapter`（封装 `nacos` 与 `HeartbeatManager`）、`EtcdRegistryAdapter`（封装 `etcd` 租约与前缀监听）、确定性 `MemoryRegistry`，以及带异常节点自动摘除的 `ServiceLoadBalancer`（`RoundRobin` / `LeastInFlight` / `Weighted`）。 |
+| **出站韧性治理** | `src/resilient_client.lin` | `ResilientCaller` 串联 `resilience` 令牌桶限流、熔断器、舱壁并发上限与有界抖动重试，严格区分 `IdempotencyClass`（仅对 `SafeIdempotent` 重试，严防非幂等写放大），并内置 `grpc` W3C `traceparent` 透传与 `smart-socket` 有界缓冲辅助。 |
+| **黄金信号与链路追踪** | `src/telemetry.lin` | 低基数 Prometheus 指标（`service_requests_total`、`service_errors_total`、`service_in_flight_requests`、`service_request_duration_seconds`、`service_registry_healthy_instances`、`service_mtls_handshakes_total`）、OpenTelemetry W3C `traceparent` 跨跳透传及标准化 `/healthz`、`/readyz`、`/metrics` 响应构造器。 |
+| **零信任 TLS 1.3 mTLS** | `src/mtls_policy.lin` | `MtlsPolicyConfig` 强制 `requireClientAuth = true`、无条件拒收 `insecureSkipVerify = true`、校验证书私钥匹配与根 CA 束，默认支持 `X25519MLKEM768` 抗量子混合 TLS 1.3。 |
+
+## 文档
+
+- [Lin 微服务与云原生开发者接入指南（中文）](docs/MICROSERVICES_GUIDE.zh-CN.md)
+- [Lin Microservices & Cloud-Native Developer Onboarding Guide (EN)](docs/MICROSERVICES_GUIDE.md)
+
+## 许可证
+
+Apache-2.0，详见 [LICENSE](LICENSE)。

@@ -1,0 +1,330 @@
+//! `ServiceChassis` unified microservice lifecycle state machine (`Starting -> Ready -> Draining -> Stopped`),
+//! 4-layer externalized configuration loading & prod fail-closed validation (`config`), and
+//! graceful drain hook orchestration.
+
+import config
+import std.strings
+import std.sync
+
+/// Lifecycle states of a microservice managed by `ServiceChassis`.
+pub enum ServiceState {
+	Starting
+	Ready
+	Draining
+	Stopped
+}
+
+def ServiceState: Eq, ToString {
+	pub fun Eq(self, other: ServiceState) -> Bool {
+		match .(self, other) {
+			.(.Starting, .Starting) => true
+			.(.Ready, .Ready) => true
+			.(.Draining, .Draining) => true
+			.(.Stopped, .Stopped) => true
+			_ => false
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Starting => "starting"
+			.Ready => "ready"
+			.Draining => "draining"
+			.Stopped => "stopped"
+		}
+	}
+}
+
+/// Validated runtime configuration extracted from 4-layer `config.Config`.
+pub struct ChassisConfig {
+	pub serviceName: String
+	pub serviceVersion: String
+	pub environment: String
+	pub bindHost: String
+	pub bindPort: I64
+	pub drainTimeoutMs: I64
+	pub requireMtls: Bool
+	pub tlsCertPem: String
+	pub tlsKeyPem: String
+	pub tlsClientCaPem: String
+	pub allowInsecureDebug: Bool
+	pub redactedSummary: String
+}
+
+def ChassisConfig {
+	/// Validates configuration invariants; enforces strict fail-closed rules when `environment == "prod"`.
+	pub fun Validate(self) -> Unit ! ServiceKitError {
+		if self.serviceName.Len() == 0 || self.serviceName.Len() > 64 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "service.name must be 1..64 ASCII characters"))
+		}
+		var i: I64 = 0
+		let nb = self.serviceName.Bytes()
+		for i < nb.Len() {
+			let c = nb[i]
+			let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
+				c == b'-' || c == b'_'
+			if !ok {
+				return .Err(ServiceKitError.New(.InvalidConfig, "service.name contains illegal character"))
+			}
+			i += 1
+		}
+		if self.bindPort < 1 || self.bindPort > 65535 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "service.port must be in 1..65535"))
+		}
+		if self.drainTimeoutMs < 0 || self.drainTimeoutMs > 300_000 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "service.drain_timeout_ms must be in 0..300000"))
+		}
+		let envLower = self.environment.ToAsciiLower()
+		if envLower != "dev" && envLower != "staging" && envLower != "prod" {
+			return .Err(ServiceKitError.New(.InvalidConfig, "service.env must be one of dev|staging|prod"))
+		}
+		if envLower == "prod" {
+			if self.allowInsecureDebug {
+				return .Err(ServiceKitError.New(.InvalidConfig, "prod fail-closed: debug/insecure mode forbidden"))
+			}
+			if !self.requireMtls {
+				return .Err(ServiceKitError.New(.InvalidConfig, "prod fail-closed: service-to-service mTLS is mandatory"))
+			}
+			if self.tlsCertPem.Len() == 0 || self.tlsKeyPem.Len() == 0 || self.tlsClientCaPem.Len() == 0 {
+				return .Err(ServiceKitError.New(
+					.InvalidConfig,
+					"prod fail-closed: tls.cert_pem, tls.key_pem, and tls.client_ca_pem must all be provided",
+				))
+			}
+		} else if self.requireMtls {
+			if self.tlsCertPem.Len() == 0 || self.tlsKeyPem.Len() == 0 || self.tlsClientCaPem.Len() == 0 {
+				return .Err(ServiceKitError.New(
+					.InvalidConfig,
+					"mTLS enabled: tls.cert_pem, tls.key_pem, and tls.client_ca_pem must all be provided",
+				))
+			}
+		}
+		.Ok(.())
+	}
+}
+
+/// 4-layer configuration source bundle:
+/// 1. Built-in safe defaults
+/// 2. External TOML document (optional)
+/// 3. Environment variable map (`prefix`, e.g. `"SVC_"`, nested separator `"__"`)
+/// 4. Explicit runtime key-value overrides
+pub fun LoadChassisConfig(
+	tomlSrc: String,
+	envPrefix: String,
+	envMap: Map[String, String],
+	overrides: Map[String, String],
+) -> ChassisConfig ! ServiceKitError {
+	var builder = config.ConfigBuilder
+		.New()
+		.MarkSecret("tls.key_pem")
+		.MarkSecret("auth.secret")
+		.MarkSecret("db.password")
+	builder = match builder.AddDefaultStr("service.name", "") {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultStr("service.version", "0.1.0") {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultStr("service.env", "dev") {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultStr("service.host", "127.0.0.1") {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultI64("service.port", 8080) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultI64("service.drain_timeout_ms", 15000) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultBool("tls.require_mtls", false) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+	builder = match builder.AddDefaultBool("service.allow_insecure_debug", false) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
+
+	if tomlSrc.Len() > 0 {
+		builder = builder.AddToml(tomlSrc)
+	}
+	if envMap.Len() > 0 {
+		let pfx = if envPrefix.Len() > 0 {
+			envPrefix
+		} else {
+			"SVC_"
+		}
+		builder = builder.AddEnvMap(pfx, "__", envMap)
+	}
+	let oKeys = overrides.Keys()
+	var oi: I64 = 0
+	for oi < oKeys.Len() {
+		let k = oKeys[oi]
+		if let .Some(v) = overrides.Get(k) {
+			builder = builder.AddOverride(k, config.ParseScalarText(v))
+		}
+		oi += 1
+	}
+
+	let cfg = match builder.Build() {
+		.Ok(c) => c
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, "config build failed: " + e.ToString()))
+	}
+
+	let parsed = ChassisConfig{
+		serviceName: cfg.GetStringOr("service.name", "")
+		serviceVersion: cfg.GetStringOr("service.version", "0.1.0")
+		environment: cfg.GetStringOr("service.env", "dev")
+		bindHost: cfg.GetStringOr("service.host", "127.0.0.1")
+		bindPort: cfg.GetI64Or("service.port", 8080)
+		drainTimeoutMs: cfg.GetI64Or("service.drain_timeout_ms", 15000)
+		requireMtls: cfg.GetBoolOr("tls.require_mtls", false)
+		tlsCertPem: cfg.GetStringOr("tls.cert_pem", "")
+		tlsKeyPem: cfg.GetStringOr("tls.key_pem", "")
+		tlsClientCaPem: cfg.GetStringOr("tls.client_ca_pem", "")
+		allowInsecureDebug: cfg.GetBoolOr("service.allow_insecure_debug", false)
+		redactedSummary: cfg.FormatSummary()
+	}
+	try parsed.Validate()
+	.Ok(parsed)
+}
+
+/// Named cleanup/drain callback executed in LIFO order during graceful shutdown.
+struct DrainHookEntry {
+	name: String
+	hook: () -> Unit ! ServiceKitError
+}
+
+struct ChassisInner {
+	state: ServiceState
+	hooks: List[DrainHookEntry]
+	drainErrors: List[String]
+}
+
+/// Thread-safe microservice lifecycle coordinator (`Starting -> Ready -> Draining -> Stopped`)
+/// with LIFO graceful drain hooks (ready to bind OS `SIGTERM`/`SIGINT` handlers once upstream
+/// signal API `lin#144` lands).
+pub struct ServiceChassis {
+	pub config: ChassisConfig
+	inner: ^sync.RwLock[ChassisInner]
+}
+
+def ServiceChassis {
+	/// Creates a new `ServiceChassis` in `.Starting` state after validating `cfg`.
+	pub fun New(cfg: ChassisConfig) -> ServiceChassis ! ServiceKitError {
+		try cfg.Validate()
+		.Ok(ServiceChassis{
+			config: cfg
+			inner: box sync.RwLock[ChassisInner].New(ChassisInner{ state: .Starting; hooks: []; drainErrors: [] })
+		})
+	}
+
+	/// Returns the current lifecycle state.
+	pub fun State(self) -> ServiceState {
+		self.inner.WithRead((st: ^ChassisInner) => (*st).state)
+	}
+
+	/// Returns `true` only when the service is `.Ready` to receive traffic.
+	pub fun IsReady(self) -> Bool {
+		self.State() == .Ready
+	}
+
+	/// Returns `true` while the service process is alive (not `.Stopped`).
+	pub fun IsAlive(self) -> Bool {
+		self.State() != .Stopped
+	}
+
+	/// Registers a graceful drain hook (executed in reverse LIFO order during `Shutdown`).
+	pub fun RegisterDrainHook(self, name: String, hook: () -> Unit ! ServiceKitError) -> Unit ! ServiceKitError {
+		if name.Len() == 0 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "drain hook name cannot be empty"))
+		}
+		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).state == .Stopped {
+				return "cannot register drain hook after service is stopped"
+			}
+			(*st).hooks.Push(DrainHookEntry{ name: name; hook: hook })
+			""
+		})
+		if errMsg.Len() > 0 {
+			return .Err(ServiceKitError.New(.InvalidState, errMsg))
+		}
+		.Ok(.())
+	}
+
+	/// Transitions `Starting -> Ready`. Rejects illegal transitions.
+	pub fun MarkReady(self) -> Unit ! ServiceKitError {
+		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).state != .Starting {
+				return "MarkReady requires Starting state, current=" + (*st).state.ToString()
+			}
+			(*st).state = .Ready
+			""
+		})
+		if errMsg.Len() > 0 {
+			return .Err(ServiceKitError.New(.InvalidState, errMsg))
+		}
+		.Ok(.())
+	}
+
+	/// Transitions `Starting | Ready -> Draining` so `/readyz` flips to 503 immediately while
+	/// in-flight traffic completes.
+	pub fun BeginDrain(self) -> Unit ! ServiceKitError {
+		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).state == .Stopped {
+				return "cannot drain an already stopped service"
+			}
+			(*st).state = .Draining
+			""
+		})
+		if errMsg.Len() > 0 {
+			return .Err(ServiceKitError.New(.InvalidState, errMsg))
+		}
+		.Ok(.())
+	}
+
+	/// Transitions into `.Draining`, runs all registered drain hooks in LIFO order (outside the
+	/// state lock to prevent deadlock), records any hook errors, and transitions to `.Stopped`.
+	/// Returns list of hook error messages (empty on completely clean shutdown).
+	pub fun Shutdown(self) -> List[String] {
+		let hooksToRun = self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).state == .Stopped {
+				return List[DrainHookEntry].New()
+			}
+			(*st).state = .Draining
+			let copy = List[DrainHookEntry].WithCapacity((*st).hooks.Len())
+			var i: I64 = 0
+			for i < (*st).hooks.Len() {
+				copy.Push((*st).hooks[i])
+				i += 1
+			}
+			(*st).hooks = []
+			copy
+		})
+
+		let errs: List[String] = []
+		var idx = hooksToRun.Len() - 1
+		for idx >= 0 {
+			let entry = hooksToRun[idx]
+			match entry.hook() {
+				.Ok(_) => {}
+				.Err(e) => errs.Push(entry.name + ": " + e.ToString())
+			}
+			idx -= 1
+		}
+
+		_ = self.inner.WithWrite((st: ^ChassisInner) => {
+			(*st).state = .Stopped
+			(*st).drainErrors = errs
+			0
+		})
+		errs
+	}
+}

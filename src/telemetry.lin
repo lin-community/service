@@ -1,0 +1,202 @@
+//! Unified Golden Signals observability (`prometheus` low-cardinality metrics + `otel` W3C
+//! `traceparent` cross-hop tracing) and standardized `/healthz`, `/readyz`, `/metrics` endpoints.
+
+import otel
+import prometheus
+import std.strings
+
+/// Standardized HTTP health/readiness/metrics response struct ready for any HTTP/router adapter.
+pub struct ProbeHttpResponse {
+	pub statusCode: I64
+	pub contentType: String
+	pub body: String
+}
+
+/// Low-cardinality Golden Signals Prometheus metrics + OpenTelemetry tracer bundle.
+pub struct ServiceTelemetry {
+	pub serviceName: String
+	pub promRegistry: prometheus.Registry
+	pub requestsTotal: prometheus.Counter
+	pub errorsTotal: prometheus.Counter
+	pub inFlightGauge: prometheus.Gauge
+	pub requestDurationSeconds: prometheus.Histogram
+	pub healthyInstancesGauge: prometheus.Gauge
+	pub mtlsHandshakesTotal: prometheus.Counter
+	pub tracerProvider: otel.TracerProvider
+	pub tracer: otel.Tracer
+}
+
+def ServiceTelemetry {
+	/// Constructs a unified telemetry bundle with low-cardinality Golden Signals metrics and
+	/// an `otel.TracerProvider` attached to the given optional `MemorySpanExporter`.
+	pub fun New(
+		serviceName: String,
+		serviceVersion: String,
+		memExporter: ?otel.MemorySpanExporter,
+	) -> ServiceTelemetry ! ServiceKitError {
+		let reg = prometheus.Registry.New()
+		let reqs = match reg.Counter("service_requests_total", "Total microservice requests handled") {
+			.Ok(c) => c
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+		let errs = match reg.Counter("service_errors_total", "Total microservice request errors") {
+			.Ok(c) => c
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+		let inflight = match reg.Gauge("service_in_flight_requests", "Current in-flight microservice requests") {
+			.Ok(g) => g
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+		let durBuckets: List[F64] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+		let dur = match reg.Histogram(
+			"service_request_duration_seconds",
+			"Microservice request latency distribution in seconds",
+			durBuckets,
+		) {
+			.Ok(h) => h
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+		let healthyG = match reg.Gauge("service_registry_healthy_instances", "Discovered healthy backend instances") {
+			.Ok(g) => g
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+		let mtlsC = match reg.Counter("service_mtls_handshakes_total", "Total zero-trust mTLS handshakes completed") {
+			.Ok(c) => c
+			.Err(e) => return .Err(ServiceKitError.New(.TelemetryError, e.ToString()))
+		}
+
+		let res = otel.Resource.New(serviceName).WithServiceVersion(serviceVersion)
+		var tp = otel.TracerProvider.New(res)
+		if let .Some(exp) = memExporter {
+			tp = tp.WithMemoryExporter(exp)
+		}
+		let tr = tp.Tracer("service-kit")
+
+		.Ok(ServiceTelemetry{
+			serviceName: serviceName
+			promRegistry: reg
+			requestsTotal: reqs
+			errorsTotal: errs
+			inFlightGauge: inflight
+			requestDurationSeconds: dur
+			healthyInstancesGauge: healthyG
+			mtlsHandshakesTotal: mtlsC
+			tracerProvider: tp
+			tracer: tr
+		})
+	}
+
+	/// Records a completed request in Golden Signals Prometheus metrics (low-cardinality, no PII).
+	pub fun RecordRequest(self, durationMs: F64, isError: Bool) {
+		self.requestsTotal.Inc()
+		if isError {
+			self.errorsTotal.Inc()
+		}
+		let secs = if durationMs >= 0.0 {
+			durationMs / 1000.0
+		} else {
+			0.0
+		}
+		self.requestDurationSeconds.Observe(secs)
+	}
+
+	pub fun SetHealthyInstances(self, count: I64) {
+		let v = if count >= 0 { count as F64 } else { 0.0 }
+		self.healthyInstancesGauge.Set(v)
+	}
+
+	/// Extracts an incoming W3C `traceparent` header from `headers` (case-insensitive via `otel`),
+	/// starts a child `otel.Span` preserving `traceId` with a fresh `spanId`, and returns the span.
+	pub fun StartServerSpanFromHeaders(
+		self,
+		spanName: String,
+		headers: Map[String, String],
+		operation: String,
+	) -> otel.Span {
+		let parentCtx = otel.ExtractHeaders(headers)
+		let sp = if parentCtx.IsValid() {
+			self.tracer.StartSpanFromContext(spanName, parentCtx)
+		} else {
+			self.tracer.StartSpan(spanName)
+		}
+		sp.SetAttribute(otel.Attribute.Str("service.name", self.serviceName))
+		sp.SetAttribute(otel.Attribute.Str("rpc.method", operation))
+		sp
+	}
+
+	/// Injects W3C `traceparent` (and `tracestate` if present) from `span` into outbound `headers`.
+	pub fun InjectSpanHeaders(self, span: otel.Span, headers: Map[String, String]) {
+		otel.InjectHeaders(span.Context(), headers)
+	}
+
+	/// Renders Prometheus text exposition output for `/metrics`.
+	pub fun RenderPrometheus(self) -> String {
+		self.promRegistry.Render()
+	}
+
+	/// Exports buffered OTel spans as OTLP/HTTP JSON v1.3.
+	pub fun ExportSpansJson(self, spans: List[otel.SpanData]) -> String {
+		otel.EncodeTracesJson(spans)
+	}
+}
+
+fun EscapeJsonText(s: String) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len())
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Standardized `/healthz` liveness probe: `200 OK` while alive, `503` when `.Stopped`.
+pub fun BuildHealthzResponse(chassis: ServiceChassis) -> ProbeHttpResponse {
+	let st = chassis.State()
+	let alive = st != .Stopped
+	let code = if alive { 200 } else { 503 }
+	let status = if alive { "alive" } else { "stopped" }
+	let body = #"{"status":""# + status + #"","service":""# + EscapeJsonText(chassis.config.serviceName) +
+		#"","state":""# + st.ToString() + "}"
+	ProbeHttpResponse{
+		statusCode: code
+		contentType: "application/json; charset=utf-8"
+		body: body
+	}
+}
+
+/// Standardized `/readyz` readiness probe: `200 OK` ONLY in `.Ready` state (`503` in `Starting`/`Draining`/`Stopped`).
+pub fun BuildReadyzResponse(chassis: ServiceChassis) -> ProbeHttpResponse {
+	let st = chassis.State()
+	let ready = st == .Ready
+	let code = if ready { 200 } else { 503 }
+	let status = if ready { "ready" } else { "not_ready" }
+	let body = #"{"status":""# + status + #"","service":""# + EscapeJsonText(chassis.config.serviceName) +
+		#"","state":""# + st.ToString() + "}"
+	ProbeHttpResponse{
+		statusCode: code
+		contentType: "application/json; charset=utf-8"
+		body: body
+	}
+}
+
+/// Standardized `/metrics` Prometheus exposition response.
+pub fun BuildMetricsResponse(telemetry: ServiceTelemetry) -> ProbeHttpResponse {
+	ProbeHttpResponse{
+		statusCode: 200
+		contentType: "text/plain; version=0.0.4; charset=utf-8"
+		body: telemetry.RenderPrometheus()
+	}
+}
