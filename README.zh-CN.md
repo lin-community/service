@@ -1,10 +1,31 @@
+[English](README.md) | 简体中文 · [微服务开发者接入指南](docs/MICROSERVICES_GUIDE.zh-CN.md)
+
 # service-kit
 
-[English README](README.md) · [微服务开发者接入指南](docs/MICROSERVICES_GUIDE.zh-CN.md)
+**纯 Lin 统一微服务运行时大动脉底座（`v0.1.0`）**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
 
-**纯 Lin 统一微服务运行时大动脉底座**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
+## 安装
 
-## 核心模块
+要求 **Lin `>=0.22.0`**。
+
+```toml
+[dependencies]
+service_kit = { pkg = "lin-community/service-kit", version = "0.1.0" }
+```
+
+## 目录结构与核心模块
+
+```text
+service-kit/
+└── src/
+    ├── chassis.lin            # 生命周期状态机与 4 层配置加载校验
+    ├── discovery.lin          # Nacos / etcd / Memory 注册发现 DIP 与负载均衡
+    ├── errors.lin             # 强类型微服务错误模型
+    ├── mtls_policy.lin        # 零信任 TLS 1.3 + 抗量子混合 mTLS 策略
+    ├── resilient_client.lin   # 令牌桶 / 熔断 / 舱壁 / 有界重试出站治理
+    ├── telemetry.lin          # Prometheus 黄金信号与 W3C traceparent 追踪
+    └── service_kit_test.lin   # 单元与对抗测试套件
+```
 
 | 模块 | 文件 | 核心能力 |
 | :--- | :--- | :--- |
@@ -13,6 +34,12 @@
 | **出站韧性治理** | `src/resilient_client.lin` | `ResilientCaller` 串联 `resilience` 令牌桶限流、熔断器、舱壁并发上限与有界抖动重试，严格区分 `IdempotencyClass`（仅对 `SafeIdempotent` 重试，严防非幂等写放大），并内置 `grpc` W3C `traceparent` 透传与 `smart-socket` 有界缓冲辅助。 |
 | **黄金信号与链路追踪** | `src/telemetry.lin` | 低基数 Prometheus 指标（`service_requests_total`、`service_errors_total`、`service_in_flight_requests`、`service_request_duration_seconds`、`service_registry_healthy_instances`、`service_mtls_handshakes_total`）、OpenTelemetry W3C `traceparent` 跨跳透传及标准化 `/healthz`、`/readyz`、`/metrics` 响应构造器。 |
 | **零信任 TLS 1.3 mTLS** | `src/mtls_policy.lin` | `MtlsPolicyConfig` 强制 `requireClientAuth = true`、无条件拒收 `insecureSkipVerify = true`、校验证书私钥匹配与根 CA 束，默认支持 `X25519MLKEM768` 抗量子混合 TLS 1.3。 |
+
+## 验证结果
+
+实测环境：`lin 0.22.0-dev`（`aarch64-macos`）：
+- `lin test --no-cache .`：`none`（`1.49s`）、`--opt size`（`1.75s`）、`--opt speed`（`2.22s`）、`--race`（`2.03s`）均 **`5/5`** 通过。
+- `lin check --deny-warnings`：本机 `--include-tests` 与 `x86_64-linux` 均 `0w`。
 
 ## 文档
 
