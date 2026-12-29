@@ -1,0 +1,85 @@
+//! Unit tests for container GC soft memory limit parsing and `ServiceChassis` wiring.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+pub fun TestParseMemoryLimitBytesUnitsAndValidation(t: ^testing.Test) {
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("0")), 0)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("65536")), 65_536)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes(" 1024B ")), 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("256KiB")), 256 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("64k")), 64 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("512MiB")), 512 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("512 MB")), 512 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("1GiB")), 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("2g")), 2 * 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("1TiB")), 1024 * 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("off")), MEMORY_LIMIT_UNLIMITED)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("UNLIMITED")), MEMORY_LIMIT_UNLIMITED)
+
+	t.Assert(ParseMemoryLimitBytes("").IsErr())
+	t.Assert(ParseMemoryLimitBytes("   ").IsErr())
+	t.Assert(ParseMemoryLimitBytes("-128MiB").IsErr())
+	t.Assert(ParseMemoryLimitBytes("abc").IsErr())
+	t.Assert(ParseMemoryLimitBytes("512XiB").IsErr())
+	t.Assert(ParseMemoryLimitBytes("9999999999999999999999").IsErr())
+	t.Assert(ParseMemoryLimitBytes("99999999TiB").IsErr())
+}
+
+@Test
+pub fun TestApplyMemoryLimitAndServiceChassisStartup(t: ^testing.Test) {
+	let orig = CurrentMemoryLimitBytes()
+	defer {
+		_ = ApplyMemoryLimitBytes(orig)
+	}
+
+	// 1. Direct ApplyMemoryLimit with 512MiB + restore via "off".
+	let rep = t.AssertOk(ApplyMemoryLimit("512MiB"))
+	t.Equal(rep.limitBytes, 512 * 1024 * 1024)
+	if SupportsMemoryLimit() {
+		t.Assert(rep.applied)
+		t.Assert(rep.supported)
+		t.Equal(rep.source, "config")
+		t.Equal(CurrentMemoryLimitBytes(), 512 * 1024 * 1024)
+	}
+
+	// 2. LoadChassisConfig reads service.memory_limit from TOML & overrides and rejects bad syntax.
+	let tomlSrc = """
+		[service]
+		name = "mem-svc"
+		env = "dev"
+		memory_limit = "256MiB"
+
+		"""
+	let cfg = t.AssertOk(LoadChassisConfig(tomlSrc, "SVC_", [:], [:]))
+	t.Equal(cfg.memoryLimit, "256MiB")
+
+	let chassis = t.AssertOk(ServiceChassis.New(cfg))
+	let cRep = chassis.MemoryLimitReport()
+	t.Equal(cRep.limitBytes, 256 * 1024 * 1024)
+	if ServiceChassis.SupportsMemoryLimit() {
+		t.Assert(cRep.applied)
+		t.Equal(cRep.source, "config")
+		t.Equal(CurrentMemoryLimitBytes(), 256 * 1024 * 1024)
+	}
+
+	// 3. Dynamic update via ServiceChassis.ApplyMemoryLimit("1GiB")
+	let rep2 = t.AssertOk(chassis.ApplyMemoryLimit("1GiB"))
+	t.Equal(rep2.limitBytes, 1024 * 1024 * 1024)
+	t.Equal(chassis.MemoryLimitReport().limitBytes, 1024 * 1024 * 1024)
+	if ServiceChassis.SupportsMemoryLimit() {
+		t.Equal(CurrentMemoryLimitBytes(), 1024 * 1024 * 1024)
+	}
+
+	// 4. Invalid service.memory_limit fails closed during config load / validation.
+	let badToml = """
+		[service]
+		name = "bad-mem-svc"
+		env = "dev"
+		memory_limit = "42ZB"
+
+		"""
+	t.Assert(LoadChassisConfig(badToml, "SVC_", [:], [:]).IsErr())
+}

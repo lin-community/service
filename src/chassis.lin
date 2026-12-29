@@ -49,6 +49,7 @@ pub struct ChassisConfig {
 	pub tlsClientCaPem: String
 	pub allowInsecureDebug: Bool
 	pub redactedSummary: String
+	pub memoryLimit: String = ""
 }
 
 def ChassisConfig {
@@ -98,6 +99,9 @@ def ChassisConfig {
 					"mTLS enabled: tls.cert_pem, tls.key_pem, and tls.client_ca_pem must all be provided",
 				))
 			}
+		}
+		if self.memoryLimit.Len() > 0 {
+			_ = try ParseMemoryLimitBytes(self.memoryLimit)
 		}
 		.Ok(.())
 	}
@@ -151,6 +155,10 @@ pub fun LoadChassisConfig(
 		.Ok(b) => b
 		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
 	}
+	builder = match builder.AddDefaultStr("service.memory_limit", "") {
+		.Ok(b) => b
+		.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+	}
 
 	if tomlSrc.Len() > 0 {
 		builder = builder.AddToml(tomlSrc)
@@ -191,6 +199,7 @@ pub fun LoadChassisConfig(
 		tlsClientCaPem: cfg.GetStringOr("tls.client_ca_pem", "")
 		allowInsecureDebug: cfg.GetBoolOr("service.allow_insecure_debug", false)
 		redactedSummary: cfg.FormatSummary()
+		memoryLimit: cfg.GetStringOr("service.memory_limit", "")
 	}
 	try parsed.Validate()
 	.Ok(parsed)
@@ -209,6 +218,7 @@ struct ChassisInner {
 	shutdownStarted: Bool
 	lastSignal: ?String
 	cancelHooks: List[() -> Unit]
+	memoryLimitReport: MemoryLimitReport
 }
 
 /// Thread-safe microservice lifecycle coordinator (`Starting -> Ready -> Draining -> Stopped`)
@@ -221,9 +231,11 @@ pub struct ServiceChassis {
 }
 
 def ServiceChassis {
-	/// Creates a new `ServiceChassis` in `.Starting` state after validating `cfg`.
+	/// Creates a new `ServiceChassis` in `.Starting` state after validating `cfg` and applying
+	/// any configured `cfg.memoryLimit` (or `LIN_MEMLIMIT` environment variable) via `std.runtime.SetMemoryLimit`.
 	pub fun New(cfg: ChassisConfig) -> ServiceChassis ! ServiceKitError {
 		try cfg.Validate()
+		let memRep = try ApplyMemoryLimit(cfg.memoryLimit)
 		.Ok(ServiceChassis{
 			config: cfg
 			inner: box sync.RwLock[ChassisInner].New(ChassisInner{
@@ -233,6 +245,7 @@ def ServiceChassis {
 				shutdownStarted: false
 				lastSignal: .None
 				cancelHooks: []
+				memoryLimitReport: memRep
 			})
 			barrier: ShutdownBarrier.New()
 		})
