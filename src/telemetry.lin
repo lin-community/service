@@ -70,7 +70,7 @@ def ServiceTelemetry {
 		if let .Some(exp) = memExporter {
 			tp = tp.WithMemoryExporter(exp)
 		}
-		let tr = tp.Tracer("service-kit")
+		let tr = tp.Tracer("service")
 
 		.Ok(ServiceTelemetry{
 			serviceName: serviceName

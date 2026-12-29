@@ -1,6 +1,6 @@
 [English](README.md) | 简体中文 · [微服务开发者接入指南](docs/MICROSERVICES_GUIDE.zh-CN.md)
 
-# service-kit
+# service
 
 **纯 Lin 统一微服务运行时大动脉底座（`v0.1.0`）**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
 
@@ -10,13 +10,13 @@
 
 ```toml
 [dependencies]
-service_kit = { pkg = "lin-community/service-kit", version = "0.1.0" }
+service = { pkg = "lin-community/service", version = "0.1.0" }
 ```
 
 ## 目录结构与核心模块
 
 ```text
-service-kit/
+service/
 └── src/
     ├── chassis.lin            # 生命周期状态机与 4 层配置加载校验
     ├── discovery.lin          # Nacos / etcd / Memory 注册发现 DIP 与负载均衡
@@ -24,7 +24,7 @@ service-kit/
     ├── mtls_policy.lin        # 零信任 TLS 1.3 + 抗量子混合 mTLS 策略
     ├── resilient_client.lin   # 令牌桶 / 熔断 / 舱壁 / 有界重试出站治理
     ├── telemetry.lin          # Prometheus 黄金信号与 W3C traceparent 追踪
-    └── service_kit_test.lin   # 单元与对抗测试套件
+    └── service_test.lin   # 单元与对抗测试套件
 ```
 
 | 模块 | 文件 | 核心能力 |

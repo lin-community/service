@@ -1,5 +1,5 @@
 //! Comprehensive unit, adversarial, concurrency (`--race`), and real loopback mTLS E2E tests
-//! for `service-kit`.
+//! for `service`.
 
 @file:When(BuildTarget.IS_TEST)
 

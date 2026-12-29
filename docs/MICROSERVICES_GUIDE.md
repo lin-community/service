@@ -2,16 +2,16 @@
 
 [中文版指南](MICROSERVICES_GUIDE.zh-CN.md)
 
-This guide shows how to compose **`service-kit`** with the pure-Lin cloud-native ecosystem — **`lin-edge`** (edge gateway), **`nacos` / `etcd`** (service discovery & config), **`grpc` / `smart-socket`** (east-west RPC), **`tram`** (modular web services), **`lindb`** (relational SQL), **`lin-redis`** (cache/streams/pubsub), **`lin-s3`** (object storage), **`tls`** (zero-trust TLS 1.3 mTLS + PQ hybrid `X25519MLKEM768`), and **`otel` / `prometheus`** (observability) — with **zero `unsafe`** and **zero FFI/CGO**.
+This guide shows how to compose **`service`** with the pure-Lin cloud-native ecosystem — **`edge`** (edge gateway), **`nacos` / `etcd`** (service discovery & config), **`grpc` / `smart-socket`** (east-west RPC), **`tram`** (modular web services), **`lindb`** (relational SQL), **`lin-redis`** (cache/streams/pubsub), **`lin-s3`** (object storage), **`tls`** (zero-trust TLS 1.3 mTLS + PQ hybrid `X25519MLKEM768`), and **`otel` / `prometheus`** (observability) — with **zero `unsafe`** and **zero FFI/CGO**.
 
 ## 1. End-to-End Architecture
 
 ```mermaid
 flowchart LR
-    Client["External Client (HTTPS / HTTP3 / WS)"] --> Edge["lin-edge Gateway (TLS 1.3 / ACME / WAF)"]
-    Edge -->|"mTLS + W3C traceparent"| Tram["Business Service (tram + service-kit)"]
+    Client["External Client (HTTPS / HTTP3 / WS)"] --> Edge["edge Gateway (TLS 1.3 / ACME / WAF)"]
+    Edge -->|"mTLS + W3C traceparent"| Tram["Business Service (tram + service)"]
     Tram -->|"Register / Heartbeat / Discover"| Reg["nacos / etcd"]
-    Tram -->|"gRPC / smart-socket + resilience + mTLS"| Peer["Downstream Microservice (service-kit)"]
+    Tram -->|"gRPC / smart-socket + resilience + mTLS"| Peer["Downstream Microservice (service)"]
     Tram -->|"PG Wire v3 + TLS 1.3 mTLS"| DB["lindb (SQL / WAL / MVCC)"]
     Tram -->|"RESP3 + TLS 1.3 mTLS"| Cache["lin-redis (Cache / Streams / PSYNC)"]
     Tram -->|"SigV4 HTTPS mTLS"| S3["lin-s3 (Object Storage / RS4+2)"]
@@ -21,30 +21,30 @@ flowchart LR
 
 ## 2. Minimal Runnable Service Bootstrap
 
-Add `service-kit` to your service's `lin.toml`:
+Add `service` to your service's `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/service-kit" = ">=0.1.0"
+"lin-community/service" = ">=0.1.0"
 ```
 
 Bootstrap lifecycle, 4-layer config, discovery, resilient outbound calls, zero-trust mTLS, and Golden Signals telemetry in ~45 lines:
 
 ```lin
 import otel
-import service_kit
+import service
 
-pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit ! service_kit.ServiceKitError {
+pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit ! service.ServiceKitError {
 	// 1. Load 4-layer externalized config (Defaults < TOML < Env < Overrides; prod fail-closed)
-	let cfg = try service_kit.LoadChassisConfig(tomlConfig, "ORDERS_", envMap, [:])
-	let chassis = try service_kit.ServiceChassis.New(cfg)
+	let cfg = try service.LoadChassisConfig(tomlConfig, "ORDERS_", envMap, [:])
+	let chassis = try service.ServiceChassis.New(cfg)
 
 	// 2. Initialize Golden Signals Prometheus + OpenTelemetry tracer
-	let tel = try service_kit.ServiceTelemetry.New(cfg.serviceName, cfg.serviceVersion, .None)
+	let tel = try service.ServiceTelemetry.New(cfg.serviceName, cfg.serviceVersion, .None)
 
 	// 3. Register service instance & attach LIFO graceful drain hook
-	let registry = service_kit.MemoryRegistry.New() // Swap with NacosRegistryAdapter or EtcdRegistryAdapter in prod
-	let selfEp = service_kit.ServiceEndpoint{
+	let registry = service.MemoryRegistry.New() // Swap with NacosRegistryAdapter or EtcdRegistryAdapter in prod
+	let selfEp = service.ServiceEndpoint{
 		serviceName: cfg.serviceName
 		instanceId: cfg.serviceName + "-1"
 		host: cfg.bindHost
@@ -55,7 +55,7 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 
 	// 4. Configure zero-trust TLS 1.3 mTLS policy (X25519MLKEM768 PQ hybrid enabled by default)
 	if cfg.requireMtls {
-		let mtls = service_kit.MtlsPolicyConfig{
+		let mtls = service.MtlsPolicyConfig{
 			certPem: cfg.tlsCertPem
 			keyPem: cfg.tlsKeyPem
 			trustCaPem: cfg.tlsClientCaPem
@@ -66,8 +66,8 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 	}
 
 	// 5. Outbound resilient governance (circuit breaker + rate limit + idempotent-only retry)
-	let caller = try service_kit.ResilientCaller.New(service_kit.ResilientCallConfig.Default())
-	let lb = service_kit.ServiceLoadBalancer.New(.LeastInFlight, 3, 10_000)
+	let caller = try service.ResilientCaller.New(service.ResilientCallConfig.Default())
+	let lb = service.ServiceLoadBalancer.New(.LeastInFlight, 3, 10_000)
 	_ = lb
 
 	// 6. Flip /readyz from 503 -> 200 OK once listeners & deps are warm
@@ -85,8 +85,8 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 
 | Component | Default Plain Port | Default TLS 1.3 / mTLS Port | Standard Endpoints / Protocol |
 | :--- | :---: | :---: | :--- |
-| **`lin-edge`** | `8080` | `8443` | Edge reverse proxy, TLS termination, WAF, `/healthz`, `/metrics` |
-| **Business Service (`tram` + `service-kit`)** | `8081+` (dev) | `8443+` (prod) | `/healthz`, `/readyz`, `/metrics`, `/_docs` (dev only), gRPC/HTTP |
+| **`edge`** | `8080` | `8443` | Edge reverse proxy, TLS termination, WAF, `/healthz`, `/metrics` |
+| **Business Service (`tram` + `service`)** | `8081+` (dev) | `8443+` (prod) | `/healthz`, `/readyz`, `/metrics`, `/_docs` (dev only), gRPC/HTTP |
 | **`nacos`** | `8848` | `9848` (gRPC) | OpenAPI v2 + gRPC push + `HeartbeatManager` |
 | **`etcd`** | `2379` | `2379` (TLS 1.3) | HTTP/2 gRPC KV, Lease, Prefix Watch |
 | **`lindb`** | `5432` | `5432` (`SSLRequest` -> TLS 1.3) | PostgreSQL Wire v3.0 + SCRAM-SHA-256 |

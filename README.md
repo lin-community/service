@@ -1,6 +1,6 @@
 English | [简体中文](README.zh-CN.md) · [Microservices Developer Guide](docs/MICROSERVICES_GUIDE.md)
 
-# service-kit
+# service
 
 **Pure-Lin unified microservices runtime backbone (`v0.1.0`)** — connecting `config`, `nacos`, `etcd`, `grpc`, `smart-socket`, `resilience`, `otel`, `prometheus`, and `tls` into one cohesive, zero-`unsafe`, zero-FFI runtime layer (with zero dependency on `tram` so web frameworks layer cleanly on top without cycles).
 
@@ -10,13 +10,13 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-service_kit = { pkg = "lin-community/service-kit", version = "0.1.0" }
+service = { pkg = "lin-community/service", version = "0.1.0" }
 ```
 
 ## Source Layout & Core Modules
 
 ```text
-service-kit/
+service/
 └── src/
     ├── chassis.lin            # Lifecycle state machine & 4-layer config loader
     ├── discovery.lin          # Nacos / etcd / Memory discovery DIP & load balancer
@@ -24,7 +24,7 @@ service-kit/
     ├── mtls_policy.lin        # Zero-trust TLS 1.3 + PQ hybrid mTLS policy
     ├── resilient_client.lin   # TokenBucket / CircuitBreaker / Bulkhead / Retry caller
     ├── telemetry.lin          # Prometheus Golden Signals & W3C traceparent
-    └── service_kit_test.lin   # Unit & adversarial test suite
+    └── service_test.lin   # Unit & adversarial test suite
 ```
 
 | Module | File | Capabilities |

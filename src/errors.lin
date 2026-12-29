@@ -1,6 +1,6 @@
-//! Unified error types for `service-kit`.
+//! Unified error types for `service`.
 
-/// Categorized error kinds across `service-kit` subsystems.
+/// Categorized error kinds across `service` subsystems.
 pub enum ServiceKitErrorKind {
 	InvalidConfig
 	InvalidState
@@ -53,7 +53,7 @@ def ServiceKitErrorKind: Eq, ToString {
 	}
 }
 
-/// Structured error returned by all `service-kit` APIs.
+/// Structured error returned by all `service` APIs.
 pub struct ServiceKitError {
 	pub kind: ServiceKitErrorKind
 	pub message: String
@@ -61,7 +61,7 @@ pub struct ServiceKitError {
 
 def ServiceKitError: ToString {
 	pub fun ToString(self) -> String {
-		"service-kit[" + self.kind.ToString() + "]: " + self.message
+		"service[" + self.kind.ToString() + "]: " + self.message
 	}
 }
 

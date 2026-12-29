@@ -2,16 +2,16 @@
 
 [English Guide](MICROSERVICES_GUIDE.md)
 
-本指南展示如何以 **`service-kit`** 为统一运行时大动脉，将纯 Lin 云原生生态全链路串联落地——涵盖 **`lin-edge`**（边缘网关）、**`nacos` / `etcd`**（服务注册与配置中心）、**`grpc` / `smart-socket`**（东西向 RPC）、**`tram`**（模块化业务框架）、**`lindb`**（关系型 SQL）、**`lin-redis`**（缓存/Streams/主从）、**`lin-s3`**（对象存储）、**`tls`**（零信任 TLS 1.3 mTLS + `X25519MLKEM768` 抗量子混合协商）与 **`otel` / `prometheus`**（可观测性），全栈**零 `unsafe`**、**零 FFI/CGO**。
+本指南展示如何以 **`service`** 为统一运行时大动脉，将纯 Lin 云原生生态全链路串联落地——涵盖 **`edge`**（边缘网关）、**`nacos` / `etcd`**（服务注册与配置中心）、**`grpc` / `smart-socket`**（东西向 RPC）、**`tram`**（模块化业务框架）、**`lindb`**（关系型 SQL）、**`lin-redis`**（缓存/Streams/主从）、**`lin-s3`**（对象存储）、**`tls`**（零信任 TLS 1.3 mTLS + `X25519MLKEM768` 抗量子混合协商）与 **`otel` / `prometheus`**（可观测性），全栈**零 `unsafe`**、**零 FFI/CGO**。
 
 ## 1. 全栈架构拓扑
 
 ```mermaid
 flowchart LR
-    Client["外部客户端 (HTTPS / HTTP3 / WS)"] --> Edge["lin-edge 边缘网关 (TLS 1.3 / ACME / WAF)"]
-    Edge -->|"mTLS + W3C traceparent"| Tram["业务微服务 (tram + service-kit)"]
+    Client["外部客户端 (HTTPS / HTTP3 / WS)"] --> Edge["edge 边缘网关 (TLS 1.3 / ACME / WAF)"]
+    Edge -->|"mTLS + W3C traceparent"| Tram["业务微服务 (tram + service)"]
     Tram -->|"注册 / 心跳 / 健康发现"| Reg["nacos / etcd"]
-    Tram -->|"gRPC / smart-socket + resilience + mTLS"| Peer["下游微服务 (service-kit)"]
+    Tram -->|"gRPC / smart-socket + resilience + mTLS"| Peer["下游微服务 (service)"]
     Tram -->|"PG Wire v3 + TLS 1.3 mTLS"| DB["lindb (SQL / WAL / MVCC)"]
     Tram -->|"RESP3 + TLS 1.3 mTLS"| Cache["lin-redis (Cache / Streams / PSYNC)"]
     Tram -->|"SigV4 HTTPS mTLS"| S3["lin-s3 (对象存储 / RS4+2)"]
@@ -21,30 +21,30 @@ flowchart LR
 
 ## 2. 最小可运行微服务接入示例
 
-在业务仓 `lin.toml` 引入 `service-kit`：
+在业务仓 `lin.toml` 引入 `service`：
 
 ```toml
 [dependencies]
-"lin-community/service-kit" = ">=0.1.0"
+"lin-community/service" = ">=0.1.0"
 ```
 
 约 45 行代码即可完成 4 层配置校验、生命周期、服务注册与优雅摘流、零信任 mTLS 校验、出站治理与 Golden Signals 可观测接入：
 
 ```lin
 import otel
-import service_kit
+import service
 
-pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit ! service_kit.ServiceKitError {
+pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit ! service.ServiceKitError {
 	// 1. 加载 4 层外置配置（默认值 < TOML < 环境变量 < 显式覆写；prod 强制 fail-closed）
-	let cfg = try service_kit.LoadChassisConfig(tomlConfig, "ORDERS_", envMap, [:])
-	let chassis = try service_kit.ServiceChassis.New(cfg)
+	let cfg = try service.LoadChassisConfig(tomlConfig, "ORDERS_", envMap, [:])
+	let chassis = try service.ServiceChassis.New(cfg)
 
 	// 2. 初始化 Golden Signals Prometheus 指标与 OpenTelemetry Tracer
-	let tel = try service_kit.ServiceTelemetry.New(cfg.serviceName, cfg.serviceVersion, .None)
+	let tel = try service.ServiceTelemetry.New(cfg.serviceName, cfg.serviceVersion, .None)
 
 	// 3. 注册服务实例并挂载 LIFO 优雅排空钩子（生产环境可无缝替换为 NacosRegistryAdapter / EtcdRegistryAdapter）
-	let registry = service_kit.MemoryRegistry.New()
-	let selfEp = service_kit.ServiceEndpoint{
+	let registry = service.MemoryRegistry.New()
+	let selfEp = service.ServiceEndpoint{
 		serviceName: cfg.serviceName
 		instanceId: cfg.serviceName + "-1"
 		host: cfg.bindHost
@@ -55,7 +55,7 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 
 	// 4. 校验零信任 TLS 1.3 mTLS 策略（默认启用 X25519MLKEM768 抗量子混合密钥交换）
 	if cfg.requireMtls {
-		let mtls = service_kit.MtlsPolicyConfig{
+		let mtls = service.MtlsPolicyConfig{
 			certPem: cfg.tlsCertPem
 			keyPem: cfg.tlsKeyPem
 			trustCaPem: cfg.tlsClientCaPem
@@ -66,8 +66,8 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 	}
 
 	// 5. 初始化出站治理管线（熔断 + 令牌桶限流 + 仅幂等重试）与客户端负载均衡器
-	let caller = try service_kit.ResilientCaller.New(service_kit.ResilientCallConfig.Default())
-	let lb = service_kit.ServiceLoadBalancer.New(.LeastInFlight, 3, 10_000)
+	let caller = try service.ResilientCaller.New(service.ResilientCallConfig.Default())
+	let lb = service.ServiceLoadBalancer.New(.LeastInFlight, 3, 10_000)
 	_ = lb
 
 	// 6. 依赖预热完毕后切入 Ready 状态（/readyz 从 503 转为 200 OK）
@@ -85,8 +85,8 @@ pub fun RunOrderService(tomlConfig: String, envMap: Map[String, String]) -> Unit
 
 | 组件 | 默认明文端口 | 默认 TLS 1.3 / mTLS 端口 | 协议与标准端点 |
 | :--- | :---: | :---: | :--- |
-| **`lin-edge`** | `8080` | `8443` | 边缘反代、TLS 终结、WAF、`/healthz`、`/metrics` |
-| **业务服务（`tram` + `service-kit`）** | `8081+`（开发） | `8443+`（生产） | `/healthz`、`/readyz`、`/metrics`、`/_docs`（仅非 prod）、gRPC/HTTP |
+| **`edge`** | `8080` | `8443` | 边缘反代、TLS 终结、WAF、`/healthz`、`/metrics` |
+| **业务服务（`tram` + `service`）** | `8081+`（开发） | `8443+`（生产） | `/healthz`、`/readyz`、`/metrics`、`/_docs`（仅非 prod）、gRPC/HTTP |
 | **`nacos`** | `8848` | `9848`（gRPC） | OpenAPI v2 + gRPC 推送 + `HeartbeatManager` |
 | **`etcd`** | `2379` | `2379`（TLS 1.3） | HTTP/2 gRPC KV、Lease 租约、前缀 Watch |
 | **`lindb`** | `5432` | `5432`（`SSLRequest` 升级 TLS 1.3） | PostgreSQL Wire v3.0 + SCRAM-SHA-256 |
