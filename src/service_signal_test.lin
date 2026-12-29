@@ -211,3 +211,146 @@ pub fun TestChassisWaitForShutdownSignalSigintAndProgrammaticCancel(t: ^testing.
 	t.Equal(chassis2.State().ToString(), "stopped")
 	t.Assert(chassis2.LastShutdownSignal() == .None)
 }
+
+@Test
+pub fun TestChassisDrainTimeoutCutoffAndIdempotentDoubleStop(t: ^testing.Test) {
+	var cfg = MakeTestChassisConfig("timeout-cutoff-svc")
+	cfg.drainTimeoutMs = 120
+	let chassis = match ServiceChassis.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let edgeRuns = box atomic.I64.New(0)
+	let dbRuns = box atomic.I64.New(0)
+	let slowStarted = box atomic.Bool.New(false)
+	let slowRelease = Channel[Bool].New(1)
+
+	// Registration order: db-pool -> slow-flush -> edge-proxy
+	// LIFO execution order: edge-proxy -> slow-flush (times out!) -> db-pool (not reached!)
+	t.Assert(chassis.RegisterDrainHook("db-pool") { =>
+		_ = (*dbRuns).FetchAdd(1)
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("slow-flush") { =>
+		(*slowStarted).Store(true)
+		_ = slowRelease.RecvTimeoutMs(1500)
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("edge-proxy") { =>
+		_ = (*edgeRuns).FetchAdd(1)
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.MarkReady().IsOk())
+
+	let t0 = time.NowNanos()
+	let errs = chassis.Shutdown()
+	let elapsedMs = (time.NowNanos() - t0) / 1_000_000
+
+	// Release slow-flush goroutine promptly so test process exits cleanly.
+	_ = slowRelease.TrySend(true)
+
+	t.Assert(elapsedMs < 800, "slow drain hook must be cut off near 120ms, got " + elapsedMs.ToString() + "ms")
+	t.Equal(chassis.State().ToString(), "stopped")
+	t.Assert(!chassis.IsAlive())
+	t.Equal((*edgeRuns).Load(), 1)
+	t.Assert((*slowStarted).Load())
+	t.Equal((*dbRuns).Load(), 0)
+	t.Equal(errs.Len(), 1)
+	t.Assert(errs[0].Contains("slow-flush") && errs[0].Contains("timed out"), "unexpected err: " + errs[0])
+
+	// Idempotent double-stop returns immediately with identical recorded errors and does not re-run hooks.
+	let errs2 = chassis.Shutdown()
+	t.Equal(errs2.Len(), 1)
+	t.Equal(errs2[0], errs[0])
+	t.Equal((*edgeRuns).Load(), 1)
+	t.Assert(chassis.RegisterDrainHook("late-hook", => .Ok(.())).IsErr())
+}
+
+@Test
+pub fun TestChassisConcurrentHookRegistrationAndShutdownRace(t: ^testing.Test) {
+	let chassis = match ServiceChassis.New(MakeTestChassisConfig("race-chassis-svc")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(chassis.MarkReady().IsOk())
+
+	let execCount = box atomic.I64.New(0)
+	let regCount = box atomic.I64.New(0)
+	let tasks: List[Task[Bool]] = []
+
+	// 4 workers concurrently registering drain hooks while shutdown is triggered.
+	var r: I64 = 0
+	for r < 4 {
+		let wid = r
+		tasks.Push(spawn {
+			var i: I64 = 0
+			for i < 20 {
+				let hookName = "h-" + wid.ToString() + "-" + i.ToString()
+				let res = chassis.RegisterDrainHook(hookName) { =>
+					_ = (*execCount).FetchAdd(1)
+					.Ok(.())
+				}
+				if res.IsOk() {
+					_ = (*regCount).FetchAdd(1)
+				}
+				if i == 10 {
+					time.SleepMillis(2)
+				}
+				i += 1
+			}
+			true
+		})
+		r += 1
+	}
+
+	// 2 concurrent Shutdown() callers racing with registration.
+	var s: I64 = 0
+	for s < 2 {
+		tasks.Push(spawn {
+			time.SleepMillis(3)
+			let errs = chassis.Shutdown()
+			errs.Len() == 0 && chassis.State() == .Stopped
+		})
+		s += 1
+	}
+
+	// 2 concurrent status observers polling State()/IsReady()/DrainErrors().
+	var o: I64 = 0
+	for o < 2 {
+		tasks.Push(spawn {
+			var i: I64 = 0
+			for i < 100 {
+				let st = chassis.State()
+				_ = chassis.IsReady()
+				_ = chassis.DrainErrors()
+				if st == .Stopped {
+					break
+				}
+				time.SleepMillis(1)
+				i += 1
+			}
+			true
+		})
+		o += 1
+	}
+
+	var okWorkers: I64 = 0
+	for tk in tasks {
+		if tk.Join() {
+			okWorkers += 1
+		}
+	}
+	t.Equal(okWorkers, 8)
+	t.Equal(chassis.State().ToString(), "stopped")
+	// Every hook accepted before shutdown started must have executed exactly once.
+	t.Equal((*execCount).Load(), (*regCount).Load())
+	// Post-shutdown hook registration must always fail closed.
+	t.Assert(chassis.RegisterDrainHook("after-stop", => .Ok(.())).IsErr())
+}

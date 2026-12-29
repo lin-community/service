@@ -5,6 +5,7 @@
 import core.atomic
 import std.os
 import std.sync
+import std.time
 
 struct ShutdownBarrier {
 	doneCh: Channel[Bool]
@@ -30,6 +31,67 @@ def ShutdownBarrier {
 
 fun PlatformSupportsOsSignals() -> Bool {
 	true
+}
+
+fun PlatformRunDrainHooks(hooks: List[DrainHookEntry], drainTimeoutMs: I64) -> List[String] {
+	let errs: List[String] = []
+	if drainTimeoutMs <= 0 {
+		var idx = hooks.Len() - 1
+		for idx >= 0 {
+			let entry = hooks[idx]
+			match entry.hook() {
+				.Ok(_) => {}
+				.Err(e) => errs.Push(entry.name + ": " + e.ToString())
+			}
+			idx -= 1
+		}
+		return errs
+	}
+
+	let maxTimeoutMs: I64 = 9_223_372_036_854
+	let timeoutNs: I64 = if drainTimeoutMs >= maxTimeoutMs {
+		9_223_372_036_854_775_807
+	} else {
+		drainTimeoutMs * 1_000_000
+	}
+	let startNs = time.NowNanos()
+	var idx = hooks.Len() - 1
+	for idx >= 0 {
+		let entry = hooks[idx]
+		let elapsedNs = time.NowNanos() - startNs
+		if elapsedNs >= timeoutNs {
+			errs.Push(entry.name + ": drain timeout exceeded (" + drainTimeoutMs.ToString() + "ms)")
+			break
+		}
+		let remMs = (timeoutNs - elapsedNs) / 1_000_000
+		let waitMs = if remMs < 1 { 1 } else { remMs }
+		let resCh = Channel[?String].New(1)
+		let hookFn = entry.hook
+		_ = spawn {
+			let outcome: ?String = match hookFn() {
+				.Ok(_) => .None
+				.Err(e) => .Some(e.ToString())
+			}
+			_ = resCh.TrySend(outcome)
+		}
+		match resCh.RecvTimeoutMs(waitMs) {
+			.Ok(optErr) => {
+				if let .Some(msg) = optErr {
+					errs.Push(entry.name + ": " + msg)
+				}
+			}
+			.Empty => {
+				errs.Push(entry.name + ": drain hook timed out after " + drainTimeoutMs.ToString() + "ms")
+				break
+			}
+			.Closed => {
+				errs.Push(entry.name + ": drain hook aborted")
+				break
+			}
+		}
+		idx -= 1
+	}
+	errs
 }
 
 /// Active OS `SIGINT`/`SIGTERM` shutdown subscription bound to a `ServiceChassis`.

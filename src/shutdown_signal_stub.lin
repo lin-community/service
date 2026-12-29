@@ -18,6 +18,20 @@ fun PlatformSupportsOsSignals() -> Bool {
 	false
 }
 
+fun PlatformRunDrainHooks(hooks: List[DrainHookEntry], _drainTimeoutMs: I64) -> List[String] {
+	let errs: List[String] = []
+	var idx = hooks.Len() - 1
+	for idx >= 0 {
+		let entry = hooks[idx]
+		match entry.hook() {
+			.Ok(_) => {}
+			.Err(e) => errs.Push(entry.name + ": " + e.ToString())
+		}
+		idx -= 1
+	}
+	errs
+}
+
 /// Safe fallback signal handle for targets without OS `SIGINT`/`SIGTERM` delivery (e.g. `wasm32-wasi`).
 pub struct SignalShutdownHandle {
 	chassis: ServiceChassis

@@ -392,16 +392,7 @@ def ServiceChassis {
 			ci += 1
 		}
 
-		let errs: List[String] = []
-		var idx = hooksToRun.Len() - 1
-		for idx >= 0 {
-			let entry = hooksToRun[idx]
-			match entry.hook() {
-				.Ok(_) => {}
-				.Err(e) => errs.Push(entry.name + ": " + e.ToString())
-			}
-			idx -= 1
-		}
+		let errs = PlatformRunDrainHooks(hooksToRun, self.config.drainTimeoutMs)
 
 		_ = self.inner.WithWrite((st: ^ChassisInner) => {
 			(*st).state = .Stopped
