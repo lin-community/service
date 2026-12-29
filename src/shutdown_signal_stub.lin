@@ -1,0 +1,54 @@
+//! Safe fallback OS signal shutdown stub for WASI and non-signal targets.
+
+@file:When(!BuildTarget.HAS_PROCESS || !BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+
+struct ShutdownBarrier {}
+
+def ShutdownBarrier {
+	fun New() -> ShutdownBarrier {
+		ShutdownBarrier{}
+	}
+
+	fun Signal(self) {}
+
+	fun Wait(self) {}
+}
+
+fun PlatformSupportsOsSignals() -> Bool {
+	false
+}
+
+/// Safe fallback signal handle for targets without OS `SIGINT`/`SIGTERM` delivery (e.g. `wasm32-wasi`).
+pub struct SignalShutdownHandle {
+	chassis: ServiceChassis
+}
+
+def SignalShutdownHandle {
+	/// Always returns `false` on targets without OS signal delivery.
+	pub fun IsSupported(self) -> Bool {
+		false
+	}
+
+	/// Returns an `"unsupported"` fallback report immediately without blocking.
+	pub fun Wait(self) -> ShutdownSignalReport {
+		ShutdownSignalReport{
+			signalName: "unsupported"
+			triggeredBySignal: false
+			drainErrors: self.chassis.DrainErrors()
+		}
+	}
+
+	/// No-op on targets without OS signal delivery.
+	pub fun Cancel(self) {}
+}
+
+def SignalShutdownHandle: Close {
+	pub fun Close(var self) {}
+}
+
+fun InstallPlatformSignalShutdown(chassis: ServiceChassis) -> SignalShutdownHandle ! ServiceKitError {
+	if chassis.State() == .Stopped {
+		return .Err(ServiceKitError.New(.InvalidState, "cannot install signal shutdown hook on a stopped service"))
+	}
+	.Ok(SignalShutdownHandle{ chassis: chassis })
+}

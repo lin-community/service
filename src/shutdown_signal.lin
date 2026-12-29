@@ -1,0 +1,52 @@
+//! Cross-target OS `SIGINT`/`SIGTERM` graceful shutdown wiring for `ServiceChassis`.
+
+/// Outcome reported when a signal-driven or fallback graceful shutdown completes.
+pub struct ShutdownSignalReport {
+	/// Trigger signal name (`"SIGINT"`, `"SIGTERM"`), `"manual"` when cancelled or
+	/// stopped programmatically, or `"unsupported"` on targets without OS signals.
+	pub signalName: String
+	/// `true` when an OS `SIGINT`/`SIGTERM` triggered the LIFO drain sequence.
+	pub triggeredBySignal: Bool
+	/// Any error messages returned by LIFO drain hooks during shutdown.
+	pub drainErrors: List[String]
+}
+
+def ServiceChassis {
+	/// Returns `true` when the active build target supports pure-Lin OS `SIGINT`/`SIGTERM`
+	/// signal delivery via `std.os.ShutdownSignal()`, and `false` on WASI/non-signal targets.
+	pub fun SupportsOsSignals() -> Bool {
+		PlatformSupportsOsSignals()
+	}
+
+	/// Installs a native OS `SIGINT`/`SIGTERM` watcher bound to this `ServiceChassis`.
+	///
+	/// When `SIGINT` or `SIGTERM` arrives, the watcher immediately unsubscribes OS signal
+	/// delivery and executes `self.Shutdown()` (`Starting|Ready -> Draining -> Stopped`)
+	/// running all registered drain hooks in LIFO order.
+	///
+	/// On WASI or targets without OS signal support, returns a safe fallback handle with
+	/// `IsSupported() == false` instead of failing.
+	pub fun InstallSignalShutdownHook(self) -> SignalShutdownHandle ! ServiceKitError {
+		InstallPlatformSignalShutdown(self)
+	}
+
+	/// Blocks until `SIGINT` or `SIGTERM` arrives (or programmatic `Shutdown()` occurs) and
+	/// completes the LIFO graceful drain lifecycle.
+	///
+	/// On WASI / non-signal targets where `SupportsOsSignals()` is `false`, performs a safe
+	/// fallback graceful `Shutdown()` immediately so callers still execute all LIFO hooks cleanly.
+	pub fun WaitForShutdownSignal(self) -> ShutdownSignalReport ! ServiceKitError {
+		let handle = try self.InstallSignalShutdownHook()
+		if !handle.IsSupported() {
+			let errs = self.Shutdown()
+			return .Ok(ShutdownSignalReport{
+				signalName: "unsupported"
+				triggeredBySignal: false
+				drainErrors: errs
+			})
+		}
+		let report = handle.Wait()
+		handle.Cancel()
+		.Ok(report)
+	}
+}

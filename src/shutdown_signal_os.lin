@@ -1,0 +1,198 @@
+//! Native OS `SIGINT`/`SIGTERM` graceful shutdown adapter (`std.os.ShutdownSignal`).
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+
+import core.atomic
+import std.os
+import std.sync
+
+struct ShutdownBarrier {
+	doneCh: Channel[Bool]
+	closed: ^atomic.Bool
+}
+
+def ShutdownBarrier {
+	fun New() -> ShutdownBarrier {
+		ShutdownBarrier{ doneCh: Channel[Bool].New(1); closed: box atomic.Bool.New(false) }
+	}
+
+	fun Signal(self) {
+		if self.closed.CompareExchange(false, true) {
+			var ch = self.doneCh
+			ch.Close()
+		}
+	}
+
+	fun Wait(self) {
+		_ = <-self.doneCh
+	}
+}
+
+fun PlatformSupportsOsSignals() -> Bool {
+	true
+}
+
+/// Active OS `SIGINT`/`SIGTERM` shutdown subscription bound to a `ServiceChassis`.
+///
+/// Call `Wait()` to block until signal-triggered (or programmatic) shutdown finishes,
+/// or call `Cancel()` / `Close()` to detach the OS signal listener without shutting down.
+pub struct SignalShutdownHandle {
+	supported: Bool
+	chassis: ServiceChassis
+	cancelCh: Channel[Bool]
+	unsubscribedCh: Channel[Bool]
+	doneCh: Channel[Bool]
+	watcher: ?Task[Unit]
+	report: ^sync.RwLock[?ShutdownSignalReport]
+	cancelled: ^atomic.Bool
+	joined: ^atomic.Bool
+}
+
+def SignalShutdownHandle {
+	/// Returns `true` if real OS `SIGINT`/`SIGTERM` delivery is active on this handle,
+	/// or `false` if running in safe fallback mode.
+	pub fun IsSupported(self) -> Bool {
+		self.supported
+	}
+
+	/// Blocks until an OS signal triggers LIFO shutdown, `Cancel()` is invoked, or
+	/// `chassis.Shutdown()` completes programmatically. Idempotent across repeated calls.
+	pub fun Wait(self) -> ShutdownSignalReport {
+		if !self.supported {
+			return ShutdownSignalReport{
+				signalName: "unsupported"
+				triggeredBySignal: false
+				drainErrors: self.chassis.DrainErrors()
+			}
+		}
+		_ = <-self.doneCh
+		if self.joined.CompareExchange(false, true) {
+			if let .Some(tk) = self.watcher {
+				_ = tk.Join()
+			}
+		}
+		let snap = self.report.WithRead((r: ^?ShutdownSignalReport) => *r)
+		match snap {
+			.Some(rep) => rep
+			.None => ShutdownSignalReport{
+				signalName: "manual"
+				triggeredBySignal: false
+				drainErrors: self.chassis.DrainErrors()
+			}
+		}
+	}
+
+	/// Detaches the OS signal listener and restores default signal disposition without
+	/// forcing a shutdown if no signal has arrived yet (idempotent).
+	pub fun Cancel(self) {
+		if !self.supported {
+			return
+		}
+		if self.cancelled.CompareExchange(false, true) {
+			_ = self.cancelCh.TrySend(true)
+		}
+		_ = <-self.unsubscribedCh
+	}
+}
+
+def SignalShutdownHandle: Close {
+	/// Detaches the OS signal listener (alias for `Cancel()`, safe for `defer handle.Close()`).
+	pub fun Close(var self) {
+		self.Cancel()
+	}
+}
+
+fun MakeUnsupportedSignalHandle(chassis: ServiceChassis) -> SignalShutdownHandle {
+	var doneCh = Channel[Bool].New(1)
+	doneCh.Close()
+	var unsubCh = Channel[Bool].New(1)
+	unsubCh.Close()
+	SignalShutdownHandle{
+		supported: false
+		chassis: chassis
+		cancelCh: Channel[Bool].New(1)
+		unsubscribedCh: unsubCh
+		doneCh: doneCh
+		watcher: .None
+		report: box sync.RwLock[?ShutdownSignalReport].New(.None)
+		cancelled: box atomic.Bool.New(true)
+		joined: box atomic.Bool.New(true)
+	}
+}
+
+fun InstallPlatformSignalShutdown(chassis: ServiceChassis) -> SignalShutdownHandle ! ServiceKitError {
+	if chassis.State() == .Stopped {
+		return .Err(ServiceKitError.New(.InvalidState, "cannot install signal shutdown hook on a stopped service"))
+	}
+	let sigSub = match os.ShutdownSignal() {
+		.Ok(s) => s
+		.Err(e) => {
+			if e.kind == .Unsupported {
+				return .Ok(MakeUnsupportedSignalHandle(chassis))
+			}
+			return .Err(ServiceKitError.New(.InvalidState, "failed to subscribe OS shutdown signals: " + e.ToString()))
+		}
+	}
+
+	let cancelCh = Channel[Bool].New(1)
+	let unsubscribedCh = Channel[Bool].New(1)
+	let doneCh = Channel[Bool].New(1)
+	let reportBox = box sync.RwLock[?ShutdownSignalReport].New(.None)
+	let cancelled = box atomic.Bool.New(false)
+	let joined = box atomic.Bool.New(false)
+
+	let registered = chassis.RegisterCancelHook { =>
+		if cancelled.CompareExchange(false, true) {
+			_ = cancelCh.TrySend(true)
+		}
+	}
+	if !registered {
+		var subToClose = sigSub
+		subToClose.Close()
+		return .Err(ServiceKitError.New(.InvalidState, "cannot install signal shutdown hook after shutdown started"))
+	}
+
+	let watcher = spawn {
+		var sub = sigSub
+		var sigName = "manual"
+		var bySignal = false
+		select {
+			let maybeSig = <-sub.ch {
+				if let .Some(sig) = maybeSig {
+					sigName = sig.ToString()
+					bySignal = true
+				}
+			}
+			<-cancelCh {}
+		}
+		sub.Close()
+		var unsub = unsubscribedCh
+		unsub.Close()
+
+		let errs = if bySignal {
+			chassis.ShutdownInternal(.Some(sigName))
+		} else {
+			chassis.WaitForOngoingShutdown()
+		}
+
+		let rep = ShutdownSignalReport{ signalName: sigName; triggeredBySignal: bySignal; drainErrors: errs }
+		_ = reportBox.WithWrite((dst: ^?ShutdownSignalReport) => {
+			*dst = .Some(rep)
+			0
+		})
+		var done = doneCh
+		done.Close()
+	}
+
+	.Ok(SignalShutdownHandle{
+		supported: true
+		chassis: chassis
+		cancelCh: cancelCh
+		unsubscribedCh: unsubscribedCh
+		doneCh: doneCh
+		watcher: .Some(watcher)
+		report: reportBox
+		cancelled: cancelled
+		joined: joined
+	})
+}

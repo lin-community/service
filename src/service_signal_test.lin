@@ -1,0 +1,213 @@
+//! Native OS `SIGINT`/`SIGTERM` graceful shutdown E2E unit tests for `ServiceChassis`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.IS_UNIX && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.os
+import std.process
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+fun SendSelfUnixSignal(sigName: String) -> Bool {
+	var cmd = process.Command.New("/bin/sh")
+	cmd.Args(["-c", "kill -" + sigName + " $PPID"])
+	cmd.Stdout(.Null)
+	cmd.Stderr(.Null)
+	match cmd.Status() {
+		.Ok(code) => code == 0
+		.Err(_) => false
+	}
+}
+
+fun MakeTestChassisConfig(name: String) -> ChassisConfig {
+	ChassisConfig{
+		serviceName: name
+		serviceVersion: "0.1.0"
+		environment: "dev"
+		bindHost: "127.0.0.1"
+		bindPort: 8080
+		drainTimeoutMs: 5000
+		requireMtls: false
+		tlsCertPem: ""
+		tlsKeyPem: ""
+		tlsClientCaPem: ""
+		allowInsecureDebug: false
+		redactedSummary: ""
+	}
+}
+
+@Test
+pub fun TestChassisOsSignalGracefulShutdownSigtermLifo(t: ^testing.Test) {
+	t.Assert(ServiceChassis.SupportsOsSignals())
+	let chassis = match ServiceChassis.New(MakeTestChassisConfig("sigterm-svc")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let order = box sync.RwLock[List[String]].New([])
+	t.Assert(chassis.RegisterDrainHook("db-pool") { =>
+		_ = (*order).WithWrite((xs: ^List[String]) => {
+			(*xs).Push("db-pool")
+			0
+		})
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("grpc-server") { =>
+		_ = (*order).WithWrite((xs: ^List[String]) => {
+			(*xs).Push("grpc-server")
+			0
+		})
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("nacos-dereg") { =>
+		_ = (*order).WithWrite((xs: ^List[String]) => {
+			(*xs).Push("nacos-dereg")
+			0
+		})
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis.MarkReady().IsOk())
+
+	var handle = match chassis.InstallSignalShutdownHook() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("InstallSignalShutdownHook failed: " + e.ToString())
+			return
+		}
+	}
+	defer handle.Close()
+	t.Assert(handle.IsSupported())
+
+	t.Assert(SendSelfUnixSignal("TERM"), "sending SIGTERM to test process should succeed")
+
+	let report = handle.Wait()
+	t.Assert(report.triggeredBySignal)
+	t.Equal(report.signalName, "SIGTERM")
+	t.Equal(report.drainErrors.Len(), 0)
+	t.Equal(chassis.State().ToString(), "stopped")
+	t.Equal(chassis.LastShutdownSignal() ?? "", "SIGTERM")
+	t.Equal(BuildReadyzResponse(chassis).statusCode, 503)
+	t.Equal(BuildHealthzResponse(chassis).statusCode, 503)
+
+	// LIFO execution order verified: nacos-dereg -> grpc-server -> db-pool
+	let gotOrder = (*order).WithRead((xs: ^List[String]) => {
+		let copy = List[String].WithCapacity((*xs).Len())
+		var i: I64 = 0
+		for i < (*xs).Len() {
+			copy.Push((*xs)[i])
+			i += 1
+		}
+		copy
+	})
+	t.Equal(gotOrder.Len(), 3)
+	t.Equal(gotOrder[0], "nacos-dereg")
+	t.Equal(gotOrder[1], "grpc-server")
+	t.Equal(gotOrder[2], "db-pool")
+
+	// Repeated Wait() and Cancel() are idempotent after signal shutdown
+	let report2 = handle.Wait()
+	t.Equal(report2.signalName, "SIGTERM")
+	t.Assert(report2.triggeredBySignal)
+	handle.Cancel()
+}
+
+@Test
+pub fun TestChassisWaitForShutdownSignalSigintAndProgrammaticCancel(t: ^testing.Test) {
+	// 1. WaitForShutdownSignal catches SIGINT and propagates drain hook error
+	let chassis = match ServiceChassis.New(MakeTestChassisConfig("sigint-svc")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(chassis.RegisterDrainHook("flush-metrics") { =>
+		.Err(ServiceKitError.New(.TelemetryError, "collector flush timed out"))
+	}.IsOk())
+	t.Assert(chassis.RegisterDrainHook("close-listeners") { => .Ok(.()) }.IsOk())
+	t.Assert(chassis.MarkReady().IsOk())
+
+	// Guard subscription keeps SIGINT trapped before WaitForShutdownSignal subscribes.
+	var guard = match os.ShutdownSignal() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("os.ShutdownSignal guard failed: " + e.ToString())
+			return
+		}
+	}
+	defer guard.Close()
+
+	let finished = box atomic.Bool.New(false)
+	let sender = spawn {
+		time.SleepMillis(30)
+		var tries: I64 = 0
+		for !(*finished).Load() && tries < 25 {
+			_ = SendSelfUnixSignal("INT")
+			time.SleepMillis(40)
+			tries += 1
+		}
+	}
+
+	let report = match chassis.WaitForShutdownSignal() {
+		.Ok(r) => r
+		.Err(e) => {
+			(*finished).Store(true)
+			_ = sender.Join()
+			t.Fail("WaitForShutdownSignal failed: " + e.ToString())
+			return
+		}
+	}
+	(*finished).Store(true)
+	_ = sender.Join()
+
+	t.Assert(report.triggeredBySignal)
+	t.Equal(report.signalName, "SIGINT")
+	t.Equal(report.drainErrors.Len(), 1)
+	t.Assert(report.drainErrors[0].Contains("flush-metrics"))
+	t.Equal(chassis.State().ToString(), "stopped")
+	t.Equal(chassis.LastShutdownSignal() ?? "", "SIGINT")
+	t.Equal(chassis.DrainErrors().Len(), 1)
+
+	// 2. Programmatic Shutdown() unblocks a waiting SignalShutdownHandle cleanly
+	let chassis2 = match ServiceChassis.New(MakeTestChassisConfig("manual-stop-svc")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ranHook = box atomic.Bool.New(false)
+	t.Assert(chassis2.RegisterDrainHook("manual-hook") { =>
+		(*ranHook).Store(true)
+		.Ok(.())
+	}.IsOk())
+	t.Assert(chassis2.MarkReady().IsOk())
+
+	var handle2 = match chassis2.InstallSignalShutdownHook() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer handle2.Close()
+
+	let stopper = spawn {
+		time.SleepMillis(40)
+		_ = chassis2.Shutdown()
+	}
+	let manualRep = handle2.Wait()
+	_ = stopper.Join()
+
+	t.Assert(!manualRep.triggeredBySignal)
+	t.Equal(manualRep.signalName, "manual")
+	t.Equal(manualRep.drainErrors.Len(), 0)
+	t.Assert((*ranHook).Load())
+	t.Equal(chassis2.State().ToString(), "stopped")
+	t.Assert(chassis2.LastShutdownSignal() == .None)
+}

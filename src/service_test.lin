@@ -98,6 +98,54 @@ pub fun TestChassisLayeredConfigProdFailClosedAndLifoDrain(t: ^testing.Test) {
 	// LIFO execution order: nacos-dereg runs BEFORE db-pool!
 	t.Equal((*order)[0], "nacos-dereg")
 	t.Equal((*order)[1], "db-pool")
+
+	// 4. Signal shutdown hook guards & fallback invariants (cross-target)
+	t.Equal(chassis.DrainErrors().Len(), 0)
+	t.Assert(chassis.LastShutdownSignal() == .None)
+	t.Assert(
+		chassis.InstallSignalShutdownHook().IsErr(),
+		"InstallSignalShutdownHook must reject an already stopped chassis",
+	)
+	t.Assert(chassis.WaitForShutdownSignal().IsErr(), "WaitForShutdownSignal must reject an already stopped chassis")
+
+	let expectedSigSupport = BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS &&
+		(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+	t.Equal(ServiceChassis.SupportsOsSignals(), expectedSigSupport)
+
+	// Verify fresh chassis Cancel() leaves state Ready (and fallback path on non-signal targets)
+	let chassis2 = match ServiceChassis.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(chassis2.MarkReady().IsOk())
+	var sigHandle = match chassis2.InstallSignalShutdownHook() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("InstallSignalShutdownHook failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sigHandle.IsSupported(), expectedSigSupport)
+	sigHandle.Cancel()
+	sigHandle.Close()
+	t.Equal(chassis2.State().ToString(), "ready")
+	if !expectedSigSupport {
+		let fbReport = match chassis2.WaitForShutdownSignal() {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("fallback WaitForShutdownSignal failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(fbReport.signalName, "unsupported")
+		t.Assert(!fbReport.triggeredBySignal)
+		t.Equal(chassis2.State().ToString(), "stopped")
+	} else {
+		_ = chassis2.Shutdown()
+	}
 }
 
 @Test

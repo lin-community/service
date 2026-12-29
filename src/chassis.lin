@@ -206,14 +206,18 @@ struct ChassisInner {
 	state: ServiceState
 	hooks: List[DrainHookEntry]
 	drainErrors: List[String]
+	shutdownStarted: Bool
+	lastSignal: ?String
+	cancelHooks: List[() -> Unit]
 }
 
 /// Thread-safe microservice lifecycle coordinator (`Starting -> Ready -> Draining -> Stopped`)
-/// with LIFO graceful drain hooks (ready to bind OS `SIGTERM`/`SIGINT` handlers once upstream
-/// signal API `lin#144` lands).
+/// with LIFO graceful drain hooks and native pure-Lin OS `SIGINT`/`SIGTERM` shutdown integration
+/// via `std.os.ShutdownSignal()` (with safe fallback on WASI/non-signal targets).
 pub struct ServiceChassis {
 	pub config: ChassisConfig
 	inner: ^sync.RwLock[ChassisInner]
+	barrier: ShutdownBarrier
 }
 
 def ServiceChassis {
@@ -222,7 +226,15 @@ def ServiceChassis {
 		try cfg.Validate()
 		.Ok(ServiceChassis{
 			config: cfg
-			inner: box sync.RwLock[ChassisInner].New(ChassisInner{ state: .Starting; hooks: []; drainErrors: [] })
+			inner: box sync.RwLock[ChassisInner].New(ChassisInner{
+				state: .Starting
+				hooks: []
+				drainErrors: []
+				shutdownStarted: false
+				lastSignal: .None
+				cancelHooks: []
+			})
+			barrier: ShutdownBarrier.New()
 		})
 	}
 
@@ -247,8 +259,8 @@ def ServiceChassis {
 			return .Err(ServiceKitError.New(.InvalidConfig, "drain hook name cannot be empty"))
 		}
 		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
-			if (*st).state == .Stopped {
-				return "cannot register drain hook after service is stopped"
+			if (*st).state == .Stopped || (*st).shutdownStarted {
+				return "cannot register drain hook after service shutdown has started"
 			}
 			(*st).hooks.Push(DrainHookEntry{ name: name; hook: hook })
 			""
@@ -290,24 +302,82 @@ def ServiceChassis {
 		.Ok(.())
 	}
 
-	/// Transitions into `.Draining`, runs all registered drain hooks in LIFO order (outside the
-	/// state lock to prevent deadlock), records any hook errors, and transitions to `.Stopped`.
-	/// Returns list of hook error messages (empty on completely clean shutdown).
-	pub fun Shutdown(self) -> List[String] {
-		let hooksToRun = self.inner.WithWrite((st: ^ChassisInner) => {
-			if (*st).state == .Stopped {
-				return List[DrainHookEntry].New()
+	/// Returns a copy of any drain hook errors recorded during `Shutdown`.
+	pub fun DrainErrors(self) -> List[String] {
+		self.inner.WithRead((st: ^ChassisInner) => {
+			let copy = List[String].WithCapacity((*st).drainErrors.Len())
+			var i: I64 = 0
+			for i < (*st).drainErrors.Len() {
+				copy.Push((*st).drainErrors[i])
+				i += 1
 			}
+			copy
+		})
+	}
+
+	/// Returns the OS signal name (e.g. `"SIGINT"`, `"SIGTERM"`) that triggered shutdown, if any.
+	pub fun LastShutdownSignal(self) -> ?String {
+		self.inner.WithRead((st: ^ChassisInner) => (*st).lastSignal)
+	}
+
+	fun RegisterCancelHook(self, hook: () -> Unit) -> Bool {
+		self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).state == .Stopped || (*st).shutdownStarted {
+				return false
+			}
+			(*st).cancelHooks.Push(hook)
+			true
+		})
+	}
+
+	fun WaitForOngoingShutdown(self) -> List[String] {
+		let started = self.inner.WithRead((st: ^ChassisInner) => (*st).shutdownStarted)
+		if !started {
+			return []
+		}
+		self.barrier.Wait()
+		self.DrainErrors()
+	}
+
+	fun ShutdownInternal(self, triggerSignal: ?String) -> List[String] {
+		let prep = self.inner.WithWrite((st: ^ChassisInner) => {
+			if (*st).shutdownStarted {
+				return .(false, List[DrainHookEntry].New(), List[() -> Unit].New())
+			}
+			(*st).shutdownStarted = true
 			(*st).state = .Draining
-			let copy = List[DrainHookEntry].WithCapacity((*st).hooks.Len())
+			if let .Some(sigName) = triggerSignal {
+				(*st).lastSignal = .Some(sigName)
+			}
+			let copyHooks = List[DrainHookEntry].WithCapacity((*st).hooks.Len())
 			var i: I64 = 0
 			for i < (*st).hooks.Len() {
-				copy.Push((*st).hooks[i])
+				copyHooks.Push((*st).hooks[i])
 				i += 1
 			}
 			(*st).hooks = []
-			copy
+			let copyCancels = List[() -> Unit].WithCapacity((*st).cancelHooks.Len())
+			var ci: I64 = 0
+			for ci < (*st).cancelHooks.Len() {
+				copyCancels.Push((*st).cancelHooks[ci])
+				ci += 1
+			}
+			(*st).cancelHooks = []
+			.(true, copyHooks, copyCancels)
 		})
+		let isOwner = prep.0
+		if !isOwner {
+			self.barrier.Wait()
+			return self.DrainErrors()
+		}
+
+		let hooksToRun = prep.1
+		let cancelsToFire = prep.2
+		var ci: I64 = 0
+		for ci < cancelsToFire.Len() {
+			cancelsToFire[ci]()
+			ci += 1
+		}
 
 		let errs: List[String] = []
 		var idx = hooksToRun.Len() - 1
@@ -325,6 +395,15 @@ def ServiceChassis {
 			(*st).drainErrors = errs
 			0
 		})
-		errs
+		self.barrier.Signal()
+		self.DrainErrors()
+	}
+
+	/// Transitions into `.Draining`, runs all registered drain hooks in LIFO order (outside the
+	/// state lock to prevent deadlock), records any hook errors, and transitions to `.Stopped`.
+	/// Safe to call concurrently with OS signal shutdown; returns list of hook error messages
+	/// (empty on completely clean shutdown).
+	pub fun Shutdown(self) -> List[String] {
+		self.ShutdownInternal(.None)
 	}
 }
