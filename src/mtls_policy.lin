@@ -21,8 +21,8 @@ pub struct MtlsPolicyConfig {
 }
 
 def MtlsPolicyConfig {
-	/// Strictly validates zero-trust TLS 1.3 mTLS credentials and policy flags (fail-closed).
-	pub fun Validate(self) -> Unit ! ServiceKitError {
+	/// Validates zero-trust policy flags, cert/key PEM match, and trust CA bundle once, returning the parsed `TlsServerConfig`.
+	fun ValidateAndParseServerConfig(self) -> tls.TlsServerConfig ! ServiceKitError {
 		if self.insecureSkipVerify {
 			return .Err(ServiceKitError.New(.TlsPolicyViolation, "zero-trust mTLS forbids insecureSkipVerify=true"))
 		}
@@ -36,8 +36,8 @@ def MtlsPolicyConfig {
 			return .Err(ServiceKitError.New(.TlsPolicyViolation, "mTLS requires non-empty trustCaPem bundle"))
 		}
 		// Verify Ed25519 cert/key PEM match & syntax
-		match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
-			.Ok(_) => {}
+		let srv = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
+			.Ok(c) => c
 			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, "invalid cert/key PEM: " + e))
 		}
 		// Verify trust CA bundle parses cleanly and contains >= 1 certificate
@@ -48,17 +48,19 @@ def MtlsPolicyConfig {
 		if cas.Len() == 0 {
 			return .Err(ServiceKitError.New(.TlsPolicyViolation, "trustCaPem contains no X.509 certificates"))
 		}
+		.Ok(srv)
+	}
+
+	/// Strictly validates zero-trust TLS 1.3 mTLS credentials and policy flags (fail-closed).
+	pub fun Validate(self) -> Unit ! ServiceKitError {
+		_ = try self.ValidateAndParseServerConfig()
 		.Ok(.())
 	}
 
 	/// Builds a validated `tls.TlsServerConfig` enforcing TLS 1.3 mTLS client certificate
 	/// verification and configured post-quantum (`X25519MLKEM768`) policy.
 	pub fun BuildServerConfig(self) -> tls.TlsServerConfig ! ServiceKitError {
-		try self.Validate()
-		var srv = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
-			.Ok(c) => c
-			.Err(e) => return .Err(ServiceKitError.New(.TlsPolicyViolation, e))
-		}
+		var srv = try self.ValidateAndParseServerConfig()
 		srv.requireClientAuth = true
 		srv.clientRootCaPem = self.trustCaPem
 		srv.enablePostQuantum = self.enablePostQuantum

@@ -4,12 +4,12 @@
 //!
 //! Seamlessly wraps HTTP, `grpc`, and `smart-socket` outbound calls.
 
+import core.atomic
 import grpc
 import otel
 import resilience
 import smart_socket
 import std.rand
-import std.sync
 import std.time
 
 /// Idempotency classification governing whether an outbound call may ever be retried.
@@ -72,10 +72,19 @@ pub struct CallerStats {
 	pub failed: I64
 }
 
+struct CallerCounters {
+	totalAttempts: atomic.I64
+	retriesExecuted: atomic.I64
+	rateLimited: atomic.I64
+	circuitRejected: atomic.I64
+	bulkheadRejected: atomic.I64
+	succeeded: atomic.I64
+	failed: atomic.I64
+}
+
 struct CallerState {
 	bucket: resilience.TokenBucket
 	rng: rand.Rng
-	stats: CallerStats
 }
 
 /// Thread-safe outbound governance caller wrapping any HTTP, `grpc`, or `smart-socket` operation
@@ -84,7 +93,16 @@ pub struct ResilientCaller {
 	pub config: ResilientCallConfig
 	breaker: resilience.CircuitBreaker
 	bulkhead: resilience.Bulkhead
-	state: ^sync.RwLock[CallerState]
+	state: Mutex[CallerState]
+	counters: ^CallerCounters = box CallerCounters{
+		totalAttempts: atomic.I64.New(0)
+		retriesExecuted: atomic.I64.New(0)
+		rateLimited: atomic.I64.New(0)
+		circuitRejected: atomic.I64.New(0)
+		bulkheadRejected: atomic.I64.New(0)
+		succeeded: atomic.I64.New(0)
+		failed: atomic.I64.New(0)
+	}
 }
 
 @When(BuildTarget.HAS_THREADS)
@@ -120,19 +138,16 @@ def ResilientCaller {
 			config: cfg
 			breaker: brk
 			bulkhead: bh
-			state: box sync.RwLock[CallerState].New(CallerState{
-				bucket: bkt
-				rng: rand.Rng.New()
-				stats: CallerStats{
-					totalAttempts: 0
-					retriesExecuted: 0
-					rateLimited: 0
-					circuitRejected: 0
-					bulkheadRejected: 0
-					succeeded: 0
-					failed: 0
-				}
-			})
+			state: Mutex[CallerState].New(CallerState{ bucket: bkt; rng: rand.Rng.New() })
+			counters: box CallerCounters{
+				totalAttempts: atomic.I64.New(0)
+				retriesExecuted: atomic.I64.New(0)
+				rateLimited: atomic.I64.New(0)
+				circuitRejected: atomic.I64.New(0)
+				bulkheadRejected: atomic.I64.New(0)
+				succeeded: atomic.I64.New(0)
+				failed: atomic.I64.New(0)
+			}
 		})
 	}
 
@@ -141,7 +156,16 @@ def ResilientCaller {
 	}
 
 	pub fun Stats(self) -> CallerStats {
-		self.state.WithRead((st: ^CallerState) => (*st).stats)
+		let c = self.counters
+		CallerStats{
+			totalAttempts: (*c).totalAttempts.Load()
+			retriesExecuted: (*c).retriesExecuted.Load()
+			rateLimited: (*c).rateLimited.Load()
+			circuitRejected: (*c).circuitRejected.Load()
+			bulkheadRejected: (*c).bulkheadRejected.Load()
+			succeeded: (*c).succeeded.Load()
+			failed: (*c).failed.Load()
+		}
 	}
 
 	/// Executes `op` under rate limit -> circuit breaker -> bulkhead -> bounded idempotent retry.
@@ -152,29 +176,25 @@ def ResilientCaller {
 		nowMs: I64,
 		op: () -> T ! ServiceKitError,
 	) -> T ! ServiceKitError {
-		// 1. Token bucket rate limiting gate
-		let allowedRate = self.state.WithWrite((st: ^CallerState) => {
+		let c = self.counters
+		// 1. Token bucket rate limiting gate (single fast mutex lock)
+		let allowedRate = self.state.With { st =>
 			var b = (*st).bucket
 			let ok = match b.AllowAt(1.0, nowMs) {
 				.Ok(v) => v
 				.Err(_) => false
 			}
 			(*st).bucket = b
-			if !ok {
-				(*st).stats.rateLimited += 1
-			}
 			ok
-		})
+		}
 		if !allowedRate {
+			_ = (*c).rateLimited.FetchAdd(1)
 			return .Err(ServiceKitError.New(.RateLimited, "outbound rate limit exceeded"))
 		}
 
 		// 2. Bulkhead concurrency limit gate
 		if !self.bulkhead.TryAcquire() {
-			_ = self.state.WithWrite((st: ^CallerState) => {
-				(*st).stats.bulkheadRejected += 1
-				0
-			})
+			_ = (*c).bulkheadRejected.FetchAdd(1)
 			return .Err(ServiceKitError.New(.BulkheadFull, "outbound concurrency bulkhead full"))
 		}
 		defer self.bulkhead.Release()
@@ -193,28 +213,19 @@ def ResilientCaller {
 			let curNow = nowMs + elapsedMs
 			// 3. Circuit breaker gate before each attempt
 			if !self.breaker.AllowAt(curNow) {
-				_ = self.state.WithWrite((st: ^CallerState) => {
-					(*st).stats.circuitRejected += 1
-					0
-				})
+				_ = (*c).circuitRejected.FetchAdd(1)
 				return .Err(ServiceKitError.New(.CircuitOpen, "outbound circuit breaker is open"))
 			}
 
-			_ = self.state.WithWrite((st: ^CallerState) => {
-				(*st).stats.totalAttempts += 1
-				if attempt > 1 {
-					(*st).stats.retriesExecuted += 1
-				}
-				0
-			})
+			_ = (*c).totalAttempts.FetchAdd(1)
+			if attempt > 1 {
+				_ = (*c).retriesExecuted.FetchAdd(1)
+			}
 
 			match op() {
 				.Ok(val) => {
 					self.breaker.RecordSuccessAt(curNow)
-					_ = self.state.WithWrite((st: ^CallerState) => {
-						(*st).stats.succeeded += 1
-						0
-					})
+					_ = (*c).succeeded.FetchAdd(1)
 					return .Ok(val)
 				}
 				.Err(err) => {
@@ -222,18 +233,15 @@ def ResilientCaller {
 					lastErr = err
 					let canRetry = idempotency == .SafeIdempotent && err.IsRetryable() && attempt < maxAttempts
 					if !canRetry {
-						_ = self.state.WithWrite((st: ^CallerState) => {
-							(*st).stats.failed += 1
-							0
-						})
+						_ = (*c).failed.FetchAdd(1)
 						return .Err(err)
 					}
-					let maybeDelay = self.state.WithWrite[?I64]((st: ^CallerState) => {
-						var r = (*st).rng
+					let maybeDelay = self.state.With { rst =>
+						var r = (*rst).rng
 						let d = self.config.retry.NextDelayMsWithin(attempt, elapsedMs, var r)
-						(*st).rng = r
+						(*rst).rng = r
 						d
-					})
+					}
 					match maybeDelay {
 						.Some(delayMs) => {
 							if self.config.sleepBetweenRetries && delayMs > 0 {
@@ -242,10 +250,7 @@ def ResilientCaller {
 							elapsedMs += delayMs
 						}
 						.None => {
-							_ = self.state.WithWrite((st: ^CallerState) => {
-								(*st).stats.failed += 1
-								0
-							})
+							_ = (*c).failed.FetchAdd(1)
 							return .Err(err)
 						}
 					}
@@ -254,10 +259,7 @@ def ResilientCaller {
 			attempt += 1
 		}
 
-		_ = self.state.WithWrite((st: ^CallerState) => {
-			(*st).stats.failed += 1
-			0
-		})
+		_ = (*c).failed.FetchAdd(1)
 		.Err(lastErr)
 	}
 

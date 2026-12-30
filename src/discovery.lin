@@ -20,6 +20,7 @@ pub struct ServiceEndpoint {
 }
 
 def ServiceEndpoint {
+	@Inline
 	pub fun Validate(self) -> Unit ! ServiceKitError {
 		if self.serviceName.Len() == 0 || self.host.Len() == 0 {
 			return .Err(ServiceKitError.New(.InvalidConfig, "serviceName and host must be non-empty"))
@@ -37,6 +38,7 @@ def ServiceEndpoint {
 		self.host + ":" + self.port.ToString()
 	}
 
+	@Inline
 	pub fun EffectiveId(self) -> String {
 		if self.instanceId.Len() > 0 {
 			self.instanceId
@@ -47,13 +49,10 @@ def ServiceEndpoint {
 
 	pub fun Clone(self) -> ServiceEndpoint {
 		let m: Map[String, String] = [:]
-		let ks = self.metadata.Keys()
-		var i: I64 = 0
-		for i < ks.Len() {
-			if let .Some(v) = self.metadata.Get(ks[i]) {
-				m.Set(ks[i], v)
+		if self.metadata.Len() > 0 {
+			for k, v in self.metadata {
+				m.Set(k, v)
 			}
-			i += 1
 		}
 		ServiceEndpoint{
 			serviceName: self.serviceName
@@ -74,23 +73,46 @@ def ServiceEndpoint {
 
 	/// Decodes an etcd KV endpoint payload back into a validated `ServiceEndpoint`.
 	pub fun DecodeEtcdValue(serviceName: String, instanceId: String, raw: String) -> ServiceEndpoint ! ServiceKitError {
-		let parts = raw.Split("|")
-		if parts.Len() < 4 {
+		let bs = raw.Bytes()
+		let n = bs.Len()
+		var p1: I64 = 0
+		for p1 < n && bs[p1] != b'|' {
+			p1 += 1
+		}
+		if p1 >= n {
 			return .Err(ServiceKitError.New(.RegistryError, "malformed etcd endpoint payload"))
 		}
-		let port = match I64.Parse(parts[1]) {
+		var p2 = p1 + 1
+		for p2 < n && bs[p2] != b'|' {
+			p2 += 1
+		}
+		if p2 >= n {
+			return .Err(ServiceKitError.New(.RegistryError, "malformed etcd endpoint payload"))
+		}
+		var p3 = p2 + 1
+		for p3 < n && bs[p3] != b'|' {
+			p3 += 1
+		}
+		if p3 >= n {
+			return .Err(ServiceKitError.New(.RegistryError, "malformed etcd endpoint payload"))
+		}
+		var p4 = p3 + 1
+		for p4 < n && bs[p4] != b'|' {
+			p4 += 1
+		}
+		let port = match ParseSignedI64Slice(bs, p1 + 1, p2) {
 			.Some(p) => p
 			.None => return .Err(ServiceKitError.New(.RegistryError, "invalid etcd endpoint port"))
 		}
-		let weight = match I64.Parse(parts[2]) {
+		let weight = match ParseSignedI64Slice(bs, p2 + 1, p3) {
 			.Some(w) => w
 			.None => 100
 		}
-		let healthy = parts[3] == "1"
+		let healthy = p4 - (p3 + 1) == 1 && bs[p3 + 1] == b'1'
 		let ep = ServiceEndpoint{
 			serviceName: serviceName
 			instanceId: instanceId
-			host: parts[0]
+			host: raw.Slice(0, p1)
 			port: port
 			weight: if weight >= 1 && weight <= 10000 {
 				weight
@@ -102,6 +124,39 @@ def ServiceEndpoint {
 		try ep.Validate()
 		.Ok(ep)
 	}
+}
+
+@Inline
+@NoGC
+fun ParseSignedI64Slice(bs: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if end <= start {
+		return .None
+	}
+	var i = start
+	var neg = false
+	if bs[i] == b'-' {
+		neg = true
+		i += 1
+	} else if bs[i] == b'+' {
+		i += 1
+	}
+	if i >= end {
+		return .None
+	}
+	var acc: I64 = 0
+	for i < end {
+		let c = bs[i]
+		if c < b'0' || c > b'9' {
+			return .None
+		}
+		let d = (c - b'0') as I64
+		if acc > (9223372036854775807 - d) / 10 {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	if neg { .Some(-acc) } else { .Some(acc) }
 }
 
 /// DIP trait for registering, heartbeating, and deregistering service instances.
@@ -125,19 +180,19 @@ struct MemRegistryInner {
 
 /// Thread-safe in-memory `ServiceRegistry` + `ServiceDiscovery` for local dev and unit tests.
 pub struct MemoryRegistry {
-	inner: ^sync.RwLock[MemRegistryInner]
+	inner: Mutex[MemRegistryInner]
 }
 
 def MemoryRegistry {
 	pub fun New() -> MemoryRegistry {
 		MemoryRegistry{
-			inner: box sync.RwLock[MemRegistryInner].New(MemRegistryInner{ services: [:]; heartbeats: [:] })
+			inner: Mutex[MemRegistryInner].New(MemRegistryInner{ services: [:]; heartbeats: [:] })
 		}
 	}
 
 	/// Explicitly flips an instance's health status (simulates active health probe ejection/recovery).
 	pub fun SetHealthy(self, serviceName: String, instanceId: String, healthy: Bool) -> Bool {
-		self.inner.WithWrite((st: ^MemRegistryInner) => {
+		self.inner.With { st =>
 			if let .Some(m) = (*st).services.Get(serviceName) {
 				if let .Some(ep0) = m.Get(instanceId) {
 					var ep = ep0.Clone()
@@ -148,12 +203,12 @@ def MemoryRegistry {
 				}
 			}
 			false
-		})
+		}
 	}
 
 	pub fun HeartbeatCount(self, serviceName: String, instanceId: String) -> I64 {
 		let k = serviceName + "/" + instanceId
-		self.inner.WithRead((st: ^MemRegistryInner) => (*st).heartbeats.GetOr(k, 0))
+		self.inner.With { st => (*st).heartbeats.GetOr(k, 0) }
 	}
 }
 
@@ -162,7 +217,7 @@ def MemoryRegistry: ServiceRegistry {
 		try ep.Validate()
 		let id = ep.EffectiveId()
 		let cloned = ep.Clone()
-		_ = self.inner.WithWrite((st: ^MemRegistryInner) => {
+		self.inner.With { st =>
 			let m = match (*st).services.Get(cloned.serviceName) {
 				.Some(existing) => existing
 				.None => {
@@ -172,24 +227,22 @@ def MemoryRegistry: ServiceRegistry {
 			}
 			m.Set(id, cloned)
 			(*st).services.Set(cloned.serviceName, m)
-			0
-		})
+		}
 		.Ok(.())
 	}
 
 	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
-		_ = self.inner.WithWrite((st: ^MemRegistryInner) => {
+		self.inner.With { st =>
 			if let .Some(m) = (*st).services.Get(serviceName) {
 				_ = m.Delete(instanceId)
 				(*st).services.Set(serviceName, m)
 			}
-			0
-		})
+		}
 		.Ok(.())
 	}
 
 	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
-		let ok = self.inner.WithWrite((st: ^MemRegistryInner) => {
+		let ok = self.inner.With { st =>
 			if let .Some(m) = (*st).services.Get(serviceName) {
 				if m.Has(instanceId) {
 					let k = serviceName + "/" + instanceId
@@ -198,7 +251,7 @@ def MemoryRegistry: ServiceRegistry {
 				}
 			}
 			false
-		})
+		}
 		if !ok {
 			return .Err(ServiceKitError.New(.NotFound, "instance not registered: " + instanceId))
 		}
@@ -208,11 +261,12 @@ def MemoryRegistry: ServiceRegistry {
 
 def MemoryRegistry: ServiceDiscovery {
 	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
-		let out = self.inner.WithRead((st: ^MemRegistryInner) => {
-			let res: List[ServiceEndpoint] = []
+		let out = self.inner.With { st =>
+			let res = List[ServiceEndpoint].New()
 			if let .Some(m) = (*st).services.Get(serviceName) {
 				let ks = m.Keys()
 				ks.Sort()
+				res.Reserve(ks.Len())
 				var i: I64 = 0
 				for i < ks.Len() {
 					if let .Some(ep) = m.Get(ks[i]) {
@@ -224,7 +278,7 @@ def MemoryRegistry: ServiceDiscovery {
 				}
 			}
 			res
-		})
+		}
 		.Ok(out)
 	}
 }
@@ -528,7 +582,7 @@ struct LoadBalancerInner {
 /// automatic outlier ejection of failing endpoints and automatic recovery after cooldown.
 pub struct ServiceLoadBalancer {
 	pub policy: LoadBalancerPolicy
-	inner: ^sync.RwLock[LoadBalancerInner]
+	inner: Mutex[LoadBalancerInner]
 }
 
 def ServiceLoadBalancer {
@@ -545,7 +599,7 @@ def ServiceLoadBalancer {
 		}
 		ServiceLoadBalancer{
 			policy: policy
-			inner: box sync.RwLock[LoadBalancerInner].New(LoadBalancerInner{
+			inner: Mutex[LoadBalancerInner].New(LoadBalancerInner{
 				rrCursor: 0
 				weightedCursor: 0
 				states: [:]
@@ -558,104 +612,169 @@ def ServiceLoadBalancer {
 	/// Selects the next healthy, non-ejected endpoint from `candidates` at `nowMs` and increments
 	/// its in-flight counter. Caller should call `Release(ep, success, nowMs)` when done.
 	pub fun Select(self, candidates: List[ServiceEndpoint], nowMs: I64) -> ServiceEndpoint ! ServiceKitError {
-		let chosen = self.inner.WithWrite[?ServiceEndpoint]((st: ^LoadBalancerInner) => {
-			let eligible: List[ServiceEndpoint] = []
-			var i: I64 = 0
-			for i < candidates.Len() {
-				let c = candidates[i]
-				if c.healthy {
-					let id = c.EffectiveId()
-					let ejected = match (*st).states.Get(id) {
-						.Some(hs) => hs.ejectedUntilMs > nowMs
-						.None => false
-					}
-					if !ejected {
-						eligible.Push(c)
-					}
-				}
-				i += 1
-			}
-			if eligible.Len() == 0 {
-				return Option[ServiceEndpoint].None
-			}
-			let pick = match self.policy {
+		let n = candidates.Len()
+		if n == 0 {
+			return .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+		}
+		let chosenIdx = self.inner.With { st =>
+			let states = (*st).states
+			let hasStates = states.Len() > 0
+			var idx: I64 = -1
+			match self.policy {
 				.RoundRobin => {
-					let idx = (*st).rrCursor % eligible.Len()
-					(*st).rrCursor += 1
-					eligible[idx]
+					var eligibleCount: I64 = 0
+					var i: I64 = 0
+					for i < n {
+						let c = candidates[i]
+						if c.healthy {
+							var ejected = false
+							if hasStates {
+								if let .Some(hs) = states.Get(c.EffectiveId()) {
+									ejected = hs.ejectedUntilMs > nowMs
+								}
+							}
+							if !ejected {
+								eligibleCount += 1
+							}
+						}
+						i += 1
+					}
+					if eligibleCount > 0 {
+						let target = (*st).rrCursor % eligibleCount
+						(*st).rrCursor += 1
+						if eligibleCount == n {
+							idx = target
+						} else {
+							var seen: I64 = 0
+							var k: I64 = 0
+							for k < n {
+								let c = candidates[k]
+								if c.healthy {
+									var ejected = false
+									if hasStates {
+										if let .Some(hs) = states.Get(c.EffectiveId()) {
+											ejected = hs.ejectedUntilMs > nowMs
+										}
+									}
+									if !ejected {
+										if seen == target {
+											idx = k
+											break
+										}
+										seen += 1
+									}
+								}
+								k += 1
+							}
+						}
+					}
 				}
 				.LeastInFlight => {
-					var bestIdx: I64 = 0
 					var bestLoad: I64 = 9223372036854775807
-					var j: I64 = 0
-					for j < eligible.Len() {
-						let id = eligible[j].EffectiveId()
-						let curLoad = match (*st).states.Get(id) {
-							.Some(hs) => hs.inFlight
-							.None => 0
+					var i: I64 = 0
+					for i < n {
+						let c = candidates[i]
+						if c.healthy {
+							var curLoad: I64 = 0
+							var ejected = false
+							if hasStates {
+								if let .Some(hs) = states.Get(c.EffectiveId()) {
+									if hs.ejectedUntilMs > nowMs {
+										ejected = true
+									} else {
+										curLoad = hs.inFlight
+									}
+								}
+							}
+							if !ejected && curLoad < bestLoad {
+								bestLoad = curLoad
+								idx = i
+							}
 						}
-						if curLoad < bestLoad {
-							bestLoad = curLoad
-							bestIdx = j
-						}
-						j += 1
+						i += 1
 					}
-					eligible[bestIdx]
 				}
 				.Weighted => {
 					var totalW: I64 = 0
-					var j: I64 = 0
-					for j < eligible.Len() {
-						totalW += if eligible[j].weight > 0 {
-							eligible[j].weight
-						} else {
-							1
+					var eligibleCount: I64 = 0
+					var i: I64 = 0
+					for i < n {
+						let c = candidates[i]
+						if c.healthy {
+							var ejected = false
+							if hasStates {
+								if let .Some(hs) = states.Get(c.EffectiveId()) {
+									ejected = hs.ejectedUntilMs > nowMs
+								}
+							}
+							if !ejected {
+								totalW += if c.weight > 0 { c.weight } else { 1 }
+								eligibleCount += 1
+							}
 						}
-						j += 1
+						i += 1
 					}
-					let slot = (*st).weightedCursor % totalW
-					(*st).weightedCursor += 1
-					var acc: I64 = 0
-					var chosenIdx: I64 = 0
-					var k: I64 = 0
-					for k < eligible.Len() {
-						acc += if eligible[k].weight > 0 {
-							eligible[k].weight
-						} else {
-							1
+					if totalW > 0 {
+						let slot = (*st).weightedCursor % totalW
+						(*st).weightedCursor += 1
+						var acc: I64 = 0
+						let allEligible = eligibleCount == n
+						var k: I64 = 0
+						for k < n {
+							let c = candidates[k]
+							if allEligible {
+								acc += if c.weight > 0 { c.weight } else { 1 }
+								if slot < acc {
+									idx = k
+									break
+								}
+							} else if c.healthy {
+								var ejected = false
+								if hasStates {
+									if let .Some(hs) = states.Get(c.EffectiveId()) {
+										ejected = hs.ejectedUntilMs > nowMs
+									}
+								}
+								if !ejected {
+									acc += if c.weight > 0 { c.weight } else { 1 }
+									if slot < acc {
+										idx = k
+										break
+									}
+								}
+							}
+							k += 1
 						}
-						if slot < acc {
-							chosenIdx = k
-							break
-						}
-						k += 1
 					}
-					eligible[chosenIdx]
 				}
 			}
-			let pid = pick.EffectiveId()
-			let curSt = match (*st).states.Get(pid) {
-				.Some(hs) => hs
-				.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+			if idx >= 0 {
+
+				let pid = candidates[idx].EffectiveId()
+				let curSt = match states.Get(pid) {
+					.Some(hs) => hs
+					.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+				}
+				states.Set(pid, EndpointHealthState{
+					inFlight: curSt.inFlight + 1
+					consecutiveFailures: curSt.consecutiveFailures
+					ejectedUntilMs: curSt.ejectedUntilMs
+				})
 			}
-			(*st).states.Set(pid, EndpointHealthState{
-				inFlight: curSt.inFlight + 1
-				consecutiveFailures: curSt.consecutiveFailures
-				ejectedUntilMs: curSt.ejectedUntilMs
-			})
-			Option[ServiceEndpoint].Some(pick.Clone())
-		})
-		match chosen {
-			.Some(ep) => .Ok(ep)
-			.None => .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+			idx
 		}
+
+		if chosenIdx < 0 {
+			return .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+		}
+		.Ok(candidates[chosenIdx].Clone())
 	}
 
 	/// Releases an in-flight call on `ep`, resetting failure streak on success or ejecting `ep`
 	/// when consecutive failures reach `ejectAfterFailures`.
 	pub fun Release(self, ep: ServiceEndpoint, success: Bool, nowMs: I64) {
 		let pid = ep.EffectiveId()
-		_ = self.inner.WithWrite((st: ^LoadBalancerInner) => {
+		self.inner.With { st =>
 			let cur = match (*st).states.Get(pid) {
 				.Some(hs) => hs
 				.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
@@ -683,17 +802,16 @@ def ServiceLoadBalancer {
 					ejectedUntilMs: ejectUntil
 				})
 			}
-			0
-		})
+		}
 	}
 
 	pub fun IsEjected(self, instanceId: String, nowMs: I64) -> Bool {
-		self.inner.WithRead((st: ^LoadBalancerInner) => {
+		self.inner.With { st =>
 			match (*st).states.Get(instanceId) {
 				.Some(hs) => hs.ejectedUntilMs > nowMs
 				.None => false
 			}
-		})
+		}
 	}
 }
 

@@ -3,8 +3,8 @@
 //! graceful drain hook orchestration.
 
 import config
+import core.atomic
 import std.strings
-import std.sync
 
 /// Lifecycle states of a microservice managed by `ServiceChassis`.
 pub enum ServiceState {
@@ -75,11 +75,13 @@ def ChassisConfig {
 		if self.drainTimeoutMs < 0 || self.drainTimeoutMs > 300_000 {
 			return .Err(ServiceKitError.New(.InvalidConfig, "service.drain_timeout_ms must be in 0..300000"))
 		}
-		let envLower = self.environment.ToAsciiLower()
-		if envLower != "dev" && envLower != "staging" && envLower != "prod" {
+		let isDev = EqAsciiLower(self.environment, "dev")
+		let isStaging = EqAsciiLower(self.environment, "staging")
+		let isProd = EqAsciiLower(self.environment, "prod")
+		if !isDev && !isStaging && !isProd {
 			return .Err(ServiceKitError.New(.InvalidConfig, "service.env must be one of dev|staging|prod"))
 		}
-		if envLower == "prod" {
+		if isProd {
 			if self.allowInsecureDebug {
 				return .Err(ServiceKitError.New(.InvalidConfig, "prod fail-closed: debug/insecure mode forbidden"))
 			}
@@ -105,6 +107,29 @@ def ChassisConfig {
 		}
 		.Ok(.())
 	}
+}
+
+@Inline
+@NoGC
+fun EqAsciiLower(s: String, lowerLit: String) -> Bool {
+	let sb = s.Bytes()
+	let lb = lowerLit.Bytes()
+	let n = sb.Len()
+	if n != lb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var c = sb[i]
+		if c >= b'A' && c <= b'Z' {
+			c += 32u8
+		}
+		if c != lb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 /// 4-layer configuration source bundle:
@@ -226,7 +251,8 @@ struct ChassisInner {
 /// via `std.os.ShutdownSignal()` (with safe fallback on WASI/non-signal targets).
 pub struct ServiceChassis {
 	pub config: ChassisConfig
-	inner: ^sync.RwLock[ChassisInner]
+	inner: Mutex[ChassisInner]
+	stateAtomic: ^atomic.I64 = box atomic.I64.New(0)
 	barrier: ShutdownBarrier
 }
 
@@ -238,7 +264,7 @@ def ServiceChassis {
 		let memRep = try ApplyMemoryLimit(cfg.memoryLimit)
 		.Ok(ServiceChassis{
 			config: cfg
-			inner: box sync.RwLock[ChassisInner].New(ChassisInner{
+			inner: Mutex[ChassisInner].New(ChassisInner{
 				state: .Starting
 				hooks: []
 				drainErrors: []
@@ -247,23 +273,36 @@ def ServiceChassis {
 				cancelHooks: []
 				memoryLimitReport: memRep
 			})
+			stateAtomic: box atomic.I64.New(0)
 			barrier: ShutdownBarrier.New()
 		})
 	}
 
-	/// Returns the current lifecycle state.
+	/// Returns the current lifecycle state (lock-free atomic load).
+	@Inline
 	pub fun State(self) -> ServiceState {
-		self.inner.WithRead((st: ^ChassisInner) => (*st).state)
+		let code = (*self.stateAtomic).Load()
+		if code == 0 {
+			.Starting
+		} else if code == 1 {
+			.Ready
+		} else if code == 2 {
+			.Draining
+		} else {
+			.Stopped
+		}
 	}
 
 	/// Returns `true` only when the service is `.Ready` to receive traffic.
+	@Inline
 	pub fun IsReady(self) -> Bool {
-		self.State() == .Ready
+		(*self.stateAtomic).Load() == 1
 	}
 
 	/// Returns `true` while the service process is alive (not `.Stopped`).
+	@Inline
 	pub fun IsAlive(self) -> Bool {
-		self.State() != .Stopped
+		(*self.stateAtomic).Load() != 3
 	}
 
 	/// Registers a graceful drain hook (executed in reverse LIFO order during `Shutdown`).
@@ -271,13 +310,13 @@ def ServiceChassis {
 		if name.Len() == 0 {
 			return .Err(ServiceKitError.New(.InvalidConfig, "drain hook name cannot be empty"))
 		}
-		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+		let errMsg = self.inner.With { st =>
 			if (*st).state == .Stopped || (*st).shutdownStarted {
 				return "cannot register drain hook after service shutdown has started"
 			}
 			(*st).hooks.Push(DrainHookEntry{ name: name; hook: hook })
 			""
-		})
+		}
 		if errMsg.Len() > 0 {
 			return .Err(ServiceKitError.New(.InvalidState, errMsg))
 		}
@@ -286,13 +325,14 @@ def ServiceChassis {
 
 	/// Transitions `Starting -> Ready`. Rejects illegal transitions.
 	pub fun MarkReady(self) -> Unit ! ServiceKitError {
-		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+		let errMsg = self.inner.With { st =>
 			if (*st).state != .Starting {
 				return "MarkReady requires Starting state, current=" + (*st).state.ToString()
 			}
 			(*st).state = .Ready
+			(*self.stateAtomic).Store(1)
 			""
-		})
+		}
 		if errMsg.Len() > 0 {
 			return .Err(ServiceKitError.New(.InvalidState, errMsg))
 		}
@@ -302,13 +342,14 @@ def ServiceChassis {
 	/// Transitions `Starting | Ready -> Draining` so `/readyz` flips to 503 immediately while
 	/// in-flight traffic completes.
 	pub fun BeginDrain(self) -> Unit ! ServiceKitError {
-		let errMsg = self.inner.WithWrite((st: ^ChassisInner) => {
+		let errMsg = self.inner.With { st =>
 			if (*st).state == .Stopped {
 				return "cannot drain an already stopped service"
 			}
 			(*st).state = .Draining
+			(*self.stateAtomic).Store(2)
 			""
-		})
+		}
 		if errMsg.Len() > 0 {
 			return .Err(ServiceKitError.New(.InvalidState, errMsg))
 		}
@@ -317,7 +358,7 @@ def ServiceChassis {
 
 	/// Returns a copy of any drain hook errors recorded during `Shutdown`.
 	pub fun DrainErrors(self) -> List[String] {
-		self.inner.WithRead((st: ^ChassisInner) => {
+		self.inner.With { st =>
 			let copy = List[String].WithCapacity((*st).drainErrors.Len())
 			var i: I64 = 0
 			for i < (*st).drainErrors.Len() {
@@ -325,26 +366,26 @@ def ServiceChassis {
 				i += 1
 			}
 			copy
-		})
+		}
 	}
 
 	/// Returns the OS signal name (e.g. `"SIGINT"`, `"SIGTERM"`) that triggered shutdown, if any.
 	pub fun LastShutdownSignal(self) -> ?String {
-		self.inner.WithRead((st: ^ChassisInner) => (*st).lastSignal)
+		self.inner.With { st => (*st).lastSignal }
 	}
 
 	fun RegisterCancelHook(self, hook: () -> Unit) -> Bool {
-		self.inner.WithWrite((st: ^ChassisInner) => {
+		self.inner.With { st =>
 			if (*st).state == .Stopped || (*st).shutdownStarted {
 				return false
 			}
 			(*st).cancelHooks.Push(hook)
 			true
-		})
+		}
 	}
 
 	fun WaitForOngoingShutdown(self) -> List[String] {
-		let started = self.inner.WithRead((st: ^ChassisInner) => (*st).shutdownStarted)
+		let started = self.inner.With { st => (*st).shutdownStarted }
 		if !started {
 			return []
 		}
@@ -353,12 +394,13 @@ def ServiceChassis {
 	}
 
 	fun ShutdownInternal(self, triggerSignal: ?String) -> List[String] {
-		let prep = self.inner.WithWrite((st: ^ChassisInner) => {
+		let prep = self.inner.With { st =>
 			if (*st).shutdownStarted {
 				return .(false, List[DrainHookEntry].New(), List[() -> Unit].New())
 			}
 			(*st).shutdownStarted = true
 			(*st).state = .Draining
+			(*self.stateAtomic).Store(2)
 			if let .Some(sigName) = triggerSignal {
 				(*st).lastSignal = .Some(sigName)
 			}
@@ -377,28 +419,27 @@ def ServiceChassis {
 			}
 			(*st).cancelHooks = []
 			.(true, copyHooks, copyCancels)
-		})
-		let isOwner = prep.0
-		if !isOwner {
+		}
+		if !prep.0 {
 			self.barrier.Wait()
 			return self.DrainErrors()
 		}
 
 		let hooksToRun = prep.1
 		let cancelsToFire = prep.2
-		var ci: I64 = 0
-		for ci < cancelsToFire.Len() {
-			cancelsToFire[ci]()
-			ci += 1
+		var cj: I64 = 0
+		for cj < cancelsToFire.Len() {
+			cancelsToFire[cj]()
+			cj += 1
 		}
 
 		let errs = PlatformRunDrainHooks(hooksToRun, self.config.drainTimeoutMs)
 
-		_ = self.inner.WithWrite((st: ^ChassisInner) => {
-			(*st).state = .Stopped
-			(*st).drainErrors = errs
-			0
-		})
+		self.inner.With { st2 =>
+			(*st2).state = .Stopped
+			(*st2).drainErrors = errs
+			(*self.stateAtomic).Store(3)
+		}
 		self.barrier.Signal()
 		self.DrainErrors()
 	}

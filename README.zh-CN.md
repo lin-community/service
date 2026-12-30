@@ -2,15 +2,15 @@
 
 # service
 
-**纯 Lin 统一微服务运行时大动脉底座（`v0.1.0`）**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
+**纯 Lin 统一微服务运行时大动脉底座（`v0.1.3`）**——将 `config`、`nacos`、`etcd`、`grpc`、`smart-socket`、`resilience`、`otel`、`prometheus` 与 `tls` 收敛为一套零 `unsafe`、零 FFI 的标准微服务底座（不依赖 `tram`，确保上层框架单向分层无环）。
 
 ## 安装
 
-要求 **Lin `>=0.22.0`**。
+要求 **Lin `>=0.22.0-rc.1`**。
 
 ```toml
 [dependencies]
-service = { pkg = "lin-community/service", version = "0.1.0" }
+service = { pkg = "lin-community/service", version = "^0.1.3" }
 ```
 
 ## 目录结构与核心模块
@@ -35,11 +35,25 @@ service/
 | **黄金信号与链路追踪** | `src/telemetry.lin` | 低基数 Prometheus 指标（`service_requests_total`、`service_errors_total`、`service_in_flight_requests`、`service_request_duration_seconds`、`service_registry_healthy_instances`、`service_mtls_handshakes_total`）、OpenTelemetry W3C `traceparent` 跨跳透传及标准化 `/healthz`、`/readyz`、`/metrics` 响应构造器。 |
 | **零信任 TLS 1.3 mTLS** | `src/mtls_policy.lin` | `MtlsPolicyConfig` 强制 `requireClientAuth = true`、无条件拒收 `insecureSkipVerify = true`、校验证书私钥匹配与根 CA 束，默认支持 `X25519MLKEM768` 抗量子混合 TLS 1.3。 |
 
-## 验证结果
+## 验证结果与基准测试
 
-实测环境：`lin 0.22.0-dev`（`aarch64-macos`）：
-- `lin test --no-cache .`：`none`（`1.49s`）、`--opt size`（`1.75s`）、`--opt speed`（`2.22s`）、`--race`（`2.03s`）均 **`5/5`** 通过。
-- `lin check --deny-warnings`：本机 `--include-tests` 与 `x86_64-linux` 均 `0w`。
+实测环境：官方 `Lin 0.22.0-rc.1`（`aarch64-macos`）：
+- `lin fmt --check .`：通过。
+- `lin test --no-cache .` 与 `--race`：**`11/11`** 通过。
+- `lin check --deny-warnings --include-tests`：`native`、`x86_64-linux`、`x86_64-windows` 均 `0w`。
+
+基准测试（`lin bench --opt speed --samples 5 --time 200ms .`，Apple Silicon）：
+
+| 基准项 | `0.1.2` | `0.1.3` | 加速比 | 分配次数/次 |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchLoadBalancerRoundRobin` | `1.9 us` | `914.3 ns` | `2.08x` | `9 -> 1` |
+| `BenchLoadBalancerLeastInFlight` | `2.0 us` | `735.4 ns` | `2.72x` | `9 -> 1` |
+| `BenchLoadBalancerWeighted` | `2.1 us` | `838.9 ns` | `2.50x` | `9 -> 1` |
+| `BenchResilientCallerFastPath` | `1.1 us` | `321.2 ns` | `3.42x` | `5 -> 0` |
+| `BenchHealthAndReadyProbes` | `2.1 us` | `624.4 ns` | `3.36x` | `16 -> 4` |
+| `BenchEtcdEndpointCodec` | `575.3 ns` | `248.6 ns` | `2.31x` | `3 -> 1` |
+| `BenchParseMemoryLimitBytes` | `559.4 ns` | `45.0 ns` | `12.43x` | `4 -> 0` |
+| `BenchTelemetryRecordAndSpan` | `6.2 us` | `2.9 us` | `2.14x` | `25 -> 16` |
 
 ## 文档
 

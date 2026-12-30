@@ -140,11 +140,27 @@ def ServiceTelemetry {
 	}
 }
 
-fun EscapeJsonText(s: String) -> String {
-	let sb = StringBuilder.WithCapacity(s.Len())
+fun AppendEscapedJsonText(sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < bs.Len() {
+	var needEscape = false
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\\' || b == b'\n' || b == b'\r' {
+			needEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needEscape {
+		sb.Append(s)
+		return
+	}
+	if i > 0 {
+		sb.Append(s.Slice(0, i))
+	}
+	for i < n {
 		let b = bs[i]
 		if b == b'"' {
 			sb.Append(#"\""#)
@@ -159,6 +175,17 @@ fun EscapeJsonText(s: String) -> String {
 		}
 		i += 1
 	}
+}
+
+fun BuildProbeJsonBody(status: String, serviceName: String, stateStr: String) -> String {
+	let sb = StringBuilder.WithCapacity(40 + status.Len() + serviceName.Len() + stateStr.Len())
+	sb.Append(#"{"status":""#)
+	sb.Append(status)
+	sb.Append(#"","service":""#)
+	AppendEscapedJsonText(sb, serviceName)
+	sb.Append(#"","state":""#)
+	sb.Append(stateStr)
+	sb.Append(#""}"#)
 	sb.Build()
 }
 
@@ -168,12 +195,10 @@ pub fun BuildHealthzResponse(chassis: ServiceChassis) -> ProbeHttpResponse {
 	let alive = st != .Stopped
 	let code = if alive { 200 } else { 503 }
 	let status = if alive { "alive" } else { "stopped" }
-	let body = #"{"status":""# + status + #"","service":""# + EscapeJsonText(chassis.config.serviceName) +
-		#"","state":""# + st.ToString() + "}"
 	ProbeHttpResponse{
 		statusCode: code
 		contentType: "application/json; charset=utf-8"
-		body: body
+		body: BuildProbeJsonBody(status, chassis.config.serviceName, st.ToString())
 	}
 }
 
@@ -183,12 +208,10 @@ pub fun BuildReadyzResponse(chassis: ServiceChassis) -> ProbeHttpResponse {
 	let ready = st == .Ready
 	let code = if ready { 200 } else { 503 }
 	let status = if ready { "ready" } else { "not_ready" }
-	let body = #"{"status":""# + status + #"","service":""# + EscapeJsonText(chassis.config.serviceName) +
-		#"","state":""# + st.ToString() + "}"
 	ProbeHttpResponse{
 		statusCode: code
 		contentType: "application/json; charset=utf-8"
-		body: body
+		body: BuildProbeJsonBody(status, chassis.config.serviceName, st.ToString())
 	}
 }
 

@@ -1,0 +1,185 @@
+//! Performance benchmarks for `service` core runtime hot paths.
+
+@file:When(BuildTarget.IS_TEST)
+
+import otel
+import resilience
+import std.testing
+
+fun MakeBenchEndpoints() -> List[ServiceEndpoint] {
+	[
+		ServiceEndpoint{
+			serviceName: "orders"
+			instanceId: "orders-1"
+			host: "10.0.0.1"
+			port: 8080
+			weight: 100
+		},
+		ServiceEndpoint{
+			serviceName: "orders"
+			instanceId: "orders-2"
+			host: "10.0.0.2"
+			port: 8080
+			weight: 200
+		},
+		ServiceEndpoint{
+			serviceName: "orders"
+			instanceId: "orders-3"
+			host: "10.0.0.3"
+			port: 8080
+			weight: 100
+		},
+		ServiceEndpoint{
+			serviceName: "orders"
+			instanceId: "orders-4"
+			host: "10.0.0.4"
+			port: 8080
+			weight: 300
+		},
+	]
+}
+
+@Bench
+fun BenchLoadBalancerRoundRobin(b: ^testing.Bench) {
+	let lb = ServiceLoadBalancer.New(.RoundRobin, 3, 10_000)
+	let eps = MakeBenchEndpoints()
+	b.Iter { =>
+		match lb.Select(eps, 1000) {
+			.Ok(ep) => {
+				lb.Release(ep, true, 1001)
+				b.Keep(ep.port)
+			}
+			.Err(_) => panic "lb select failed"
+		}
+	}
+}
+
+@Bench
+fun BenchLoadBalancerLeastInFlight(b: ^testing.Bench) {
+	let lb = ServiceLoadBalancer.New(.LeastInFlight, 3, 10_000)
+	let eps = MakeBenchEndpoints()
+	b.Iter { =>
+		match lb.Select(eps, 1000) {
+			.Ok(ep) => {
+				lb.Release(ep, true, 1001)
+				b.Keep(ep.port)
+			}
+			.Err(_) => panic "lb least-inflight select failed"
+		}
+	}
+}
+
+@Bench
+fun BenchLoadBalancerWeighted(b: ^testing.Bench) {
+	let lb = ServiceLoadBalancer.New(.Weighted, 3, 10_000)
+	let eps = MakeBenchEndpoints()
+	b.Iter { =>
+		match lb.Select(eps, 1000) {
+			.Ok(ep) => {
+				lb.Release(ep, true, 1001)
+				b.Keep(ep.port)
+			}
+			.Err(_) => panic "lb weighted select failed"
+		}
+	}
+}
+
+@Bench
+fun BenchResilientCallerFastPath(b: ^testing.Bench) {
+	let cfg = ResilientCallConfig{
+		breaker: resilience.BreakerOptions.Default()
+		retry: resilience.RetryPolicy.Default()
+		ratePerSec: 1_000_000_000.0
+		rateBurst: 1_000_000_000.0
+		maxConcurrent: 128
+		sleepBetweenRetries: false
+	}
+	let caller = match ResilientCaller.New(cfg) {
+		.Ok(c) => c
+		.Err(_) => panic "caller init failed"
+	}
+	b.Iter { =>
+		let res = caller.ExecuteAt[I64](.SafeIdempotent, 1000) { => .Ok(42) }
+		match res {
+			.Ok(v) => b.Keep(v)
+			.Err(_) => panic "resilient execute failed"
+		}
+	}
+}
+
+@Bench
+fun BenchHealthAndReadyProbes(b: ^testing.Bench) {
+	let cfg = ChassisConfig{
+		serviceName: "order-api"
+		serviceVersion: "0.1.3"
+		environment: "dev"
+		bindHost: "127.0.0.1"
+		bindPort: 8080
+		drainTimeoutMs: 5000
+		requireMtls: false
+		tlsCertPem: ""
+		tlsKeyPem: ""
+		tlsClientCaPem: ""
+		allowInsecureDebug: false
+		redactedSummary: ""
+	}
+	let chassis = match ServiceChassis.New(cfg) {
+		.Ok(c) => c
+		.Err(_) => panic "chassis init failed"
+	}
+	_ = chassis.MarkReady()
+	b.Iter { =>
+		let h = BuildHealthzResponse(chassis)
+		let r = BuildReadyzResponse(chassis)
+		b.Keep(h.body.Len() + r.body.Len())
+	}
+}
+
+@Bench
+fun BenchEtcdEndpointCodec(b: ^testing.Bench) {
+	let ep = ServiceEndpoint{
+		serviceName: "orders"
+		instanceId: "orders-1"
+		host: "10.0.12.34"
+		port: 8443
+		weight: 250
+		healthy: true
+	}
+	let encoded = ep.EncodeEtcdValue()
+	b.SetBytes(encoded.Len())
+	b.Iter { =>
+		match ServiceEndpoint.DecodeEtcdValue("orders", "orders-1", encoded) {
+			.Ok(dec) => b.Keep(dec.port)
+			.Err(_) => panic "decode failed"
+		}
+	}
+}
+
+@Bench
+fun BenchParseMemoryLimitBytes(b: ^testing.Bench) {
+	let spec = "512MiB"
+	b.SetBytes(spec.Len())
+	b.Iter { =>
+		match ParseMemoryLimitBytes(spec) {
+			.Ok(v) => b.Keep(v)
+			.Err(_) => panic "parse memory limit failed"
+		}
+	}
+}
+
+@Bench
+fun BenchTelemetryRecordAndSpan(b: ^testing.Bench) {
+	let tel = match ServiceTelemetry.New("order-api", "0.1.3", .None) {
+		.Ok(t) => t
+		.Err(_) => panic "telemetry init failed"
+	}
+	let hdrs: Map[String, String] = [
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	]
+	b.Iter { =>
+		let sp = tel.StartServerSpanFromHeaders("GET /orders", hdrs, "orders.List")
+		tel.RecordRequest(3.2, false)
+		sp.End()
+		b.Keep(sp.Context().IsValid())
+	}
+}
