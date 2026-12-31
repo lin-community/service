@@ -61,11 +61,11 @@ registry = "https://linlang-dev.github.io/packages"
 name = "grove"
 git = "https://github.com/lin-community/grove.git"
 requested = "version:>=0.7.0"
-rev = "97aae19a6067e47e1dfe5cdf0da767e008456fa3"
+rev = "61ca90210d76648d3d6e3efb4583642238af0883"
 pkg = "lin-community/grove"
-version = "0.8.2"
+version = "0.8.4"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["gzip", "url"]
+deps = ["bytes", "gzip", "url"]
 
 [[package]]
 name = "grpc"
@@ -81,9 +81,9 @@ deps = ["tls"]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
+rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
 pkg = "lin-community/gzip"
-version = "0.3.3"
+version = "0.3.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -111,9 +111,9 @@ deps = ["tls"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "939c358811a8096697d6f5caa7dcfd3170ac566c"
+rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
 pkg = "lin-community/pqc"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -129,9 +129,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "protobuf"
 git = "https://github.com/lin-community/protobuf.git"
 requested = "version:>=0.1.5"
-rev = "b19341fd896ccf30266116711afedcba099a59bd"
+rev = "a9d4e39c4d845592f0494be7737e22d59bb0859f"
 pkg = "lin-community/protobuf"
-version = "0.1.11"
+version = "0.1.12"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "gen_kit"]
 
@@ -148,9 +148,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "03b5ff32458127ae9af552a075b706a99e682168"
+rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
 pkg = "lin-community/smart-socket"
-version = "0.2.6"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -175,7 +175,7 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "url"
 git = "https://github.com/lin-community/url.git"
-requested = "version:>=0.2.2"
+requested = "version:>=0.2.3"
 rev = "71a0fc34c0e9fbdbcdb2a133c374c3c264b6a48e"
 pkg = "lin-community/url"
 version = "0.2.3"
