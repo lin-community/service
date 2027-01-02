@@ -8,13 +8,13 @@ import std.sync
 import std.time
 
 struct ShutdownBarrier {
-	doneCh: Channel[Bool]
+	doneCh: Channel[Unit]
 	closed: ^atomic.Bool
 }
 
 def ShutdownBarrier {
 	fun New() -> ShutdownBarrier {
-		ShutdownBarrier{ doneCh: Channel[Bool].New(1); closed: box atomic.Bool.New(false) }
+		ShutdownBarrier{ doneCh: Channel[Unit].New(1); closed: box atomic.Bool.New(false) }
 	}
 
 	fun Signal(self) {
@@ -101,9 +101,9 @@ fun PlatformRunDrainHooks(hooks: List[DrainHookEntry], drainTimeoutMs: I64) -> L
 pub struct SignalShutdownHandle {
 	supported: Bool
 	chassis: ServiceChassis
-	cancelCh: Channel[Bool]
-	unsubscribedCh: Channel[Bool]
-	doneCh: Channel[Bool]
+	cancelCh: Channel[Unit]
+	unsubscribedCh: Channel[Unit]
+	doneCh: Channel[Unit]
 	watcher: ?Task[Unit]
 	report: ^sync.RwLock[?ShutdownSignalReport]
 	cancelled: ^atomic.Bool
@@ -151,7 +151,7 @@ def SignalShutdownHandle {
 			return
 		}
 		if self.cancelled.CompareExchange(false, true) {
-			_ = self.cancelCh.TrySend(true)
+			_ = self.cancelCh.TrySend(.())
 		}
 		_ = <-self.unsubscribedCh
 	}
@@ -165,14 +165,14 @@ def SignalShutdownHandle: Close {
 }
 
 fun MakeUnsupportedSignalHandle(chassis: ServiceChassis) -> SignalShutdownHandle {
-	var doneCh = Channel[Bool].New(1)
+	var doneCh = Channel[Unit].New(1)
 	doneCh.Close()
-	var unsubCh = Channel[Bool].New(1)
+	var unsubCh = Channel[Unit].New(1)
 	unsubCh.Close()
 	SignalShutdownHandle{
 		supported: false
 		chassis: chassis
-		cancelCh: Channel[Bool].New(1)
+		cancelCh: Channel[Unit].New(1)
 		unsubscribedCh: unsubCh
 		doneCh: doneCh
 		watcher: .None
@@ -196,16 +196,16 @@ fun InstallPlatformSignalShutdown(chassis: ServiceChassis) -> SignalShutdownHand
 		}
 	}
 
-	let cancelCh = Channel[Bool].New(1)
-	let unsubscribedCh = Channel[Bool].New(1)
-	let doneCh = Channel[Bool].New(1)
+	let cancelCh = Channel[Unit].New(1)
+	let unsubscribedCh = Channel[Unit].New(1)
+	let doneCh = Channel[Unit].New(1)
 	let reportBox = box sync.RwLock[?ShutdownSignalReport].New(.None)
 	let cancelled = box atomic.Bool.New(false)
 	let joined = box atomic.Bool.New(false)
 
 	let registered = chassis.RegisterCancelHook { =>
 		if cancelled.CompareExchange(false, true) {
-			_ = cancelCh.TrySend(true)
+			_ = cancelCh.TrySend(.())
 		}
 	}
 	if !registered {

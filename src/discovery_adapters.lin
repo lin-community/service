@@ -1,0 +1,272 @@
+//! Concrete `ServiceRegistry` / `ServiceDiscovery` adapters for Nacos v2 (`nacos`)
+//! and etcd v3 (`etcd`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import etcd
+import nacos
+import std.sync
+
+// --- Nacos v2 Registry Adapter (with Background HeartbeatManager) ---
+
+/// Adapter wrapping `nacos.NacosClient` and `nacos.HeartbeatManager` behind unified
+/// `ServiceRegistry` + `ServiceDiscovery` traits.
+pub struct NacosRegistryAdapter {
+	client: nacos.NacosClient
+	hbManager: nacos.HeartbeatManager
+	registered: ^sync.RwLock[Map[String, nacos.ServiceInstance]]
+}
+
+def NacosRegistryAdapter {
+	pub fun New(client: nacos.NacosClient, hbCfg: nacos.HeartbeatConfig) -> NacosRegistryAdapter ! ServiceKitError {
+		let mgr = match nacos.HeartbeatManager.New(hbCfg) {
+			.Ok(m) => m
+			.Err(e) => return .Err(ServiceKitError.New(.InvalidConfig, e.ToString()))
+		}
+		let initMap: Map[String, nacos.ServiceInstance] = [:]
+		.Ok(NacosRegistryAdapter{
+			client: client
+			hbManager: mgr
+			registered: box sync.RwLock[Map[String, nacos.ServiceInstance]].New(initMap)
+		})
+	}
+
+	/// Registers `ep` in Nacos and starts automatic background keepalive heartbeats.
+	pub fun RegisterWithKeepalive(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try self.Register(ep)
+		let cli = self.client
+		let svc = ep.serviceName
+		let inst = nacos.ServiceInstance{
+			ip: ep.host
+			port: ep.port
+			weight: ep.weight as F64
+			healthy: ep.healthy
+			metadata: ep.metadata
+		}
+		match self.hbManager.Start(
+			=> {
+				_ = try cli.Heartbeat(svc, inst)
+				.Ok(.())
+			},
+			=> {
+				_ = try cli.RegisterInstance(svc, inst)
+				.Ok(.())
+			},
+		) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Stop(self) {
+		self.hbManager.Stop()
+		self.client.Close()
+	}
+}
+
+def NacosRegistryAdapter: ServiceRegistry {
+	pub fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try ep.Validate()
+		let inst = nacos.ServiceInstance{
+			ip: ep.host
+			port: ep.port
+			weight: ep.weight as F64
+			healthy: ep.healthy
+			metadata: ep.metadata
+		}
+		match self.client.RegisterInstance(ep.serviceName, inst) {
+			.Ok(_) => {
+				let k = ep.serviceName + "/" + ep.EffectiveId()
+				_ = self.registered.WithWrite((m: ^Map[String, nacos.ServiceInstance]) => {
+					(*m).Set(k, inst)
+					0
+				})
+				.Ok(.())
+			}
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let k = serviceName + "/" + instanceId
+		let maybeInst = self.registered.WithWrite((m: ^Map[String, nacos.ServiceInstance]) => {
+			let cur = (*m).Get(k)
+			_ = (*m).Delete(k)
+			cur
+		})
+		match maybeInst {
+			.Some(inst) => match self.client.DeregisterInstance(serviceName, inst) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "nacos instance not tracked: " + instanceId))
+		}
+	}
+
+	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let k = serviceName + "/" + instanceId
+		let maybeInst = self.registered.WithRead((m: ^Map[String, nacos.ServiceInstance]) => (*m).Get(k))
+		match maybeInst {
+			.Some(inst) => match self.client.Heartbeat(serviceName, inst) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "nacos instance not tracked: " + instanceId))
+		}
+	}
+}
+
+def NacosRegistryAdapter: ServiceDiscovery {
+	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
+		let list = match self.client.ListHealthyInstances(serviceName) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let out = List[ServiceEndpoint].WithCapacity(list.Len())
+		var i: I64 = 0
+		for i < list.Len() {
+			let x = list[i]
+			let w = if x.weight >= 1.0 { x.weight as I64 } else { 1 }
+			out.Push(ServiceEndpoint{
+				serviceName: serviceName
+				instanceId: serviceName + "@" + x.Endpoint()
+				host: x.ip
+				port: x.port
+				weight: w
+				healthy: x.healthy
+				metadata: x.metadata
+			})
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+// --- etcd v3 Registry Adapter (Lease-backed KV + Prefix Discovery) ---
+
+/// Adapter wrapping `etcd.EtcdClient` using lease-attached keys `<keyPrefix>/<service>/<id>`
+/// and `PrefixRange` / `WatchPrefix` discovery.
+pub struct EtcdRegistryAdapter {
+	client: etcd.EtcdClient
+	keyPrefix: String
+	leaseTtlSecs: I64
+	leases: ^sync.RwLock[Map[String, I64]]
+}
+
+def EtcdRegistryAdapter {
+	pub fun New(
+		client: etcd.EtcdClient,
+		keyPrefix: String,
+		leaseTtlSecs: I64,
+	) -> EtcdRegistryAdapter ! ServiceKitError {
+		if leaseTtlSecs < 5 || leaseTtlSecs > 3600 {
+			return .Err(ServiceKitError.New(.InvalidConfig, "etcd leaseTtlSecs must be in 5..3600"))
+		}
+		let pfx = if keyPrefix.Len() > 0 {
+			keyPrefix
+		} else {
+			"/services"
+		}
+		let initLeases: Map[String, I64] = [:]
+		.Ok(EtcdRegistryAdapter{
+			client: client
+			keyPrefix: pfx
+			leaseTtlSecs: leaseTtlSecs
+			leases: box sync.RwLock[Map[String, I64]].New(initLeases)
+		})
+	}
+
+	fun KeyFor(self, serviceName: String, instanceId: String) -> String {
+		self.keyPrefix + "/" + serviceName + "/" + instanceId
+	}
+
+	pub fun WatchService(self, serviceName: String) -> etcd.WatchStream ! ServiceKitError {
+		let pfx = self.keyPrefix + "/" + serviceName + "/"
+		match self.client.WatchPrefix(pfx) {
+			.Ok(ws) => .Ok(ws)
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Close(self) {
+		self.client.Close()
+	}
+}
+
+def EtcdRegistryAdapter: ServiceRegistry {
+	pub fun Register(self, ep: ServiceEndpoint) -> Unit ! ServiceKitError {
+		try ep.Validate()
+		let id = ep.EffectiveId()
+		let leaseResp = match self.client.GrantLease(self.leaseTtlSecs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let key = self.KeyFor(ep.serviceName, id)
+		match self.client.PutWithLease(key, ep.EncodeEtcdValue(), leaseResp.id) {
+			.Ok(_) => {
+				_ = self.leases.WithWrite((m: ^Map[String, I64]) => {
+					(*m).Set(key, leaseResp.id)
+					0
+				})
+				.Ok(.())
+			}
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Deregister(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let key = self.KeyFor(serviceName, instanceId)
+		let maybeLease = self.leases.WithWrite((m: ^Map[String, I64]) => {
+			let cur = (*m).Get(key)
+			_ = (*m).Delete(key)
+			cur
+		})
+		if let .Some(lid) = maybeLease {
+			_ = self.client.RevokeLease(lid)
+		}
+		match self.client.Delete(key) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+	}
+
+	pub fun Heartbeat(self, serviceName: String, instanceId: String) -> Unit ! ServiceKitError {
+		let key = self.KeyFor(serviceName, instanceId)
+		let maybeLease = self.leases.WithRead((m: ^Map[String, I64]) => (*m).Get(key))
+		match maybeLease {
+			.Some(lid) => match self.client.KeepAliveOnce(lid) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+			}
+			.None => .Err(ServiceKitError.New(.NotFound, "etcd lease not found for: " + key))
+		}
+	}
+}
+
+def EtcdRegistryAdapter: ServiceDiscovery {
+	pub fun DiscoverHealthy(self, serviceName: String) -> List[ServiceEndpoint] ! ServiceKitError {
+		let pfx = self.keyPrefix + "/" + serviceName + "/"
+		let kvs = match self.client.PrefixRange(pfx) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(ServiceKitError.New(.RegistryError, e.ToString()))
+		}
+		let out = List[ServiceEndpoint].WithCapacity(kvs.Len())
+		var i: I64 = 0
+		for i < kvs.Len() {
+			let kStr = kvs[i].KeyString()
+			let vStr = kvs[i].ValueString()
+			let instId = if kStr.StartsWith(pfx) {
+				kStr.Slice(pfx.Len(), kStr.Len())
+			} else {
+				kStr
+			}
+			if let .Ok(ep) = ServiceEndpoint.DecodeEtcdValue(serviceName, instId, vStr) {
+				if ep.healthy {
+					out.Push(ep)
+				}
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+}

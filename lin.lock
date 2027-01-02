@@ -5,18 +5,18 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "config"
 git = "https://github.com/lin-community/config.git"
 requested = "version:>=0.1.0"
-rev = "9370972f09267c60f0d84eb6eb60cfc8dce92e56"
+rev = "18730ebde9b3ee2c641421e00d910c4d9f980315"
 pkg = "lin-community/config"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["dotenv", "fsnotify", "toml", "yaml"]
 
@@ -33,9 +33,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "etcd"
 git = "https://github.com/lin-community/etcd.git"
 requested = "version:>=0.1.2"
-rev = "abed5d2ad601aa057a394ed9392775efa4d1f5c1"
+rev = "3e64ed70bc974bcefd40e3a87374d87c363e46de"
 pkg = "lin-community/etcd"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["grpc", "protobuf", "tls"]
 
@@ -61,9 +61,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "grove"
 git = "https://github.com/lin-community/grove.git"
 requested = "version:>=0.7.0"
-rev = "86839c1922e5f37c0c937f3227867236da5fec66"
+rev = "6eab68b1f77a05abff77b718c9128287153519ca"
 pkg = "lin-community/grove"
-version = "0.8.5"
+version = "0.9.0"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "gzip", "url"]
 
@@ -71,9 +71,9 @@ deps = ["bytes", "gzip", "url"]
 name = "grpc"
 git = "https://github.com/lin-community/grpc.git"
 requested = "version:>=0.2.3"
-rev = "072230a3b463fd9aecd18d48953d1b4f92255ac0"
+rev = "17656c47da45f91523f3519c1fdc0264a3cc9e56"
 pkg = "lin-community/grpc"
-version = "0.2.9"
+version = "0.2.10"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -81,9 +81,9 @@ deps = ["tls"]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "85c16619b4c641a76575358cae6939a332ab5ed6"
+rev = "02747adc1e38628153c3a41d5cdaecdfc1e816c0"
 pkg = "lin-community/gzip"
-version = "0.3.5"
+version = "0.3.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -91,9 +91,9 @@ deps = ["bytes"]
 name = "nacos"
 git = "https://github.com/lin-community/nacos.git"
 requested = "version:>=0.1.2"
-rev = "b1531d357e0b65fbe7bc50e74555b22d26872eca"
+rev = "f1ba90531b7f5ae2790d9c32b2f3406fd0eecd3f"
 pkg = "lin-community/nacos"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["grove", "grpc", "resilience"]
 
@@ -101,9 +101,9 @@ deps = ["grove", "grpc", "resilience"]
 name = "otel"
 git = "https://github.com/lin-community/otel.git"
 requested = "version:>=0.2.1"
-rev = "f9808ad8dc3199b2315b683e0166f1a6e8bf6c13"
+rev = "fb4c41fac65ca1c4e18482e31f21d1735dc6da99"
 pkg = "lin-community/otel"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -111,27 +111,27 @@ deps = ["tls"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "0110637cbefb8baa5005529a9624f7feb5946512"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.5"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "prometheus"
 git = "https://github.com/lin-community/prometheus.git"
 requested = "version:>=0.2.1"
-rev = "983ad2c8a3c22c5d0385f3226b339b6c5f441ad6"
+rev = "b44dc26ce1750638539b98076562a2dbbd77b3d6"
 pkg = "lin-community/prometheus"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "protobuf"
 git = "https://github.com/lin-community/protobuf.git"
 requested = "version:>=0.1.5"
-rev = "bfa6ae345c84ef00475200ff7383ffe907e56291"
+rev = "5a153ab04095abd80e66adf77c2cb4c43e1f281d"
 pkg = "lin-community/protobuf"
-version = "0.1.13"
+version = "0.1.14"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "gen_kit"]
 
@@ -139,27 +139,27 @@ deps = ["bytes", "gen_kit"]
 name = "resilience"
 git = "https://github.com/lin-community/resilience.git"
 requested = "version:>=0.1.3"
-rev = "21638c7ef6d4c2024adb569382e577477ff81776"
+rev = "07375065cd536add06ad9fedd576d14a6878130c"
 pkg = "lin-community/resilience"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
+rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
 pkg = "lin-community/smart-socket"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
 
@@ -167,25 +167,25 @@ deps = ["pqc"]
 name = "toml"
 git = "https://github.com/lin-community/toml.git"
 requested = "version:>=0.2.0"
-rev = "dc612fb2f404b8cd83e4cfe4e9fac761475a63e3"
+rev = "258d28c0142f665e6ecc597c3e6e154b372aee95"
 pkg = "lin-community/toml"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "url"
 git = "https://github.com/lin-community/url.git"
 requested = "version:>=0.2.3"
-rev = "76ad3357f502ed94cde4c66166b081fb7a18c201"
+rev = "777e5af38356964757556dc86b20f3f551d484b9"
 pkg = "lin-community/url"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "yaml"
 git = "https://github.com/lin-community/yaml.git"
 requested = "version:>=0.2.0"
-rev = "e1dd36c9ef0daa4b0da0247e4f3212c4d58c65f8"
+rev = "15f7525f7541bf13ea39400ea54e94213fdd3891"
 pkg = "lin-community/yaml"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"

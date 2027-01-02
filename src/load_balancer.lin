@@ -1,0 +1,256 @@
+//! Thread-safe client-side load balancer (`RoundRobin`, `LeastInFlight`, `Weighted`)
+//! with automatic outlier ejection of failing endpoints and cooldown recovery.
+
+/// Client-side load-balancing policy.
+pub enum LoadBalancerPolicy {
+	RoundRobin
+	LeastInFlight
+	Weighted
+}
+
+struct EndpointHealthState {
+	inFlight: I64
+	consecutiveFailures: I64
+	ejectedUntilMs: I64
+}
+
+struct LoadBalancerInner {
+	rrCursor: I64
+	weightedCursor: I64
+	states: Map[String, EndpointHealthState]
+	ejectAfterFailures: I64
+	ejectDurationMs: I64
+}
+
+@Inline
+fun IsEndpointEjected(
+	states: Map[String, EndpointHealthState],
+	hasStates: Bool,
+	c: ServiceEndpoint,
+	nowMs: I64,
+) -> Bool {
+	if !hasStates {
+		return false
+	}
+	match states.Get(c.EffectiveId()) {
+		.Some(hs) => hs.ejectedUntilMs > nowMs
+		.None => false
+	}
+}
+
+fun PickRoundRobin(st: ^LoadBalancerInner, candidates: List[ServiceEndpoint], nowMs: I64) -> I64 {
+	let n = candidates.Len()
+	let states = (*st).states
+	let hasStates = states.Len() > 0
+	var eligibleCount: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = candidates[i]
+		if c.healthy && !IsEndpointEjected(states, hasStates, c, nowMs) {
+			eligibleCount += 1
+		}
+		i += 1
+	}
+	if eligibleCount == 0 {
+		return -1
+	}
+	let target = (*st).rrCursor % eligibleCount
+	(*st).rrCursor += 1
+	if eligibleCount == n {
+		return target
+	}
+	var seen: I64 = 0
+	var k: I64 = 0
+	for k < n {
+		let c = candidates[k]
+		if c.healthy && !IsEndpointEjected(states, hasStates, c, nowMs) {
+			if seen == target {
+				return k
+			}
+			seen += 1
+		}
+		k += 1
+	}
+	-1
+}
+
+fun PickLeastInFlight(st: ^LoadBalancerInner, candidates: List[ServiceEndpoint], nowMs: I64) -> I64 {
+	let n = candidates.Len()
+	let states = (*st).states
+	let hasStates = states.Len() > 0
+	var bestLoad: I64 = 9223372036854775807
+	var idx: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		let c = candidates[i]
+		if c.healthy {
+			var curLoad: I64 = 0
+			var ejected = false
+			if hasStates {
+				if let .Some(hs) = states.Get(c.EffectiveId()) {
+					if hs.ejectedUntilMs > nowMs {
+						ejected = true
+					} else {
+						curLoad = hs.inFlight
+					}
+				}
+			}
+			if !ejected && curLoad < bestLoad {
+				bestLoad = curLoad
+				idx = i
+				if bestLoad == 0 {
+					return i
+				}
+			}
+		}
+		i += 1
+	}
+	idx
+}
+
+fun PickWeighted(st: ^LoadBalancerInner, candidates: List[ServiceEndpoint], nowMs: I64) -> I64 {
+	let n = candidates.Len()
+	let states = (*st).states
+	let hasStates = states.Len() > 0
+	var totalW: I64 = 0
+	var eligibleCount: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = candidates[i]
+		if c.healthy && !IsEndpointEjected(states, hasStates, c, nowMs) {
+			totalW += if c.weight > 0 { c.weight } else { 1 }
+			eligibleCount += 1
+		}
+		i += 1
+	}
+	if totalW <= 0 {
+		return -1
+	}
+	let slot = (*st).weightedCursor % totalW
+	(*st).weightedCursor += 1
+	var acc: I64 = 0
+	let allEligible = eligibleCount == n
+	var k: I64 = 0
+	for k < n {
+		let c = candidates[k]
+		if allEligible || (c.healthy && !IsEndpointEjected(states, hasStates, c, nowMs)) {
+			acc += if c.weight > 0 { c.weight } else { 1 }
+			if slot < acc {
+				return k
+			}
+		}
+		k += 1
+	}
+	-1
+}
+
+/// Thread-safe client-side load balancer (`RoundRobin`, `LeastInFlight`, `Weighted`) with
+/// automatic outlier ejection of failing endpoints and automatic recovery after cooldown.
+pub struct ServiceLoadBalancer {
+	pub policy: LoadBalancerPolicy
+	inner: Mutex[LoadBalancerInner]
+}
+
+def ServiceLoadBalancer {
+	pub fun New(policy: LoadBalancerPolicy, ejectAfterFailures: I64, ejectDurationMs: I64) -> ServiceLoadBalancer {
+		let thr = if ejectAfterFailures > 0 {
+			ejectAfterFailures
+		} else {
+			3
+		}
+		let dur = if ejectDurationMs > 0 {
+			ejectDurationMs
+		} else {
+			10_000
+		}
+		ServiceLoadBalancer{
+			policy: policy
+			inner: Mutex[LoadBalancerInner].New(LoadBalancerInner{
+				rrCursor: 0
+				weightedCursor: 0
+				states: [:]
+				ejectAfterFailures: thr
+				ejectDurationMs: dur
+			})
+		}
+	}
+
+	/// Selects the next healthy, non-ejected endpoint from `candidates` at `nowMs` and increments
+	/// its in-flight counter. Caller should call `Release(ep, success, nowMs)` when done.
+	pub fun Select(self, candidates: List[ServiceEndpoint], nowMs: I64) -> ServiceEndpoint ! ServiceKitError {
+		let n = candidates.Len()
+		if n == 0 {
+			return .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+		}
+		let chosenIdx = self.inner.With { st =>
+			let idx = match self.policy {
+				.RoundRobin => PickRoundRobin(st, candidates, nowMs)
+				.LeastInFlight => PickLeastInFlight(st, candidates, nowMs)
+				.Weighted => PickWeighted(st, candidates, nowMs)
+			}
+			if idx >= 0 {
+				let states = (*st).states
+				let pid = candidates[idx].EffectiveId()
+				let curSt = match states.Get(pid) {
+					.Some(hs) => hs
+					.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+				}
+				states.Set(pid, EndpointHealthState{
+					inFlight: curSt.inFlight + 1
+					consecutiveFailures: curSt.consecutiveFailures
+					ejectedUntilMs: curSt.ejectedUntilMs
+				})
+			}
+			idx
+		}
+
+		if chosenIdx < 0 {
+			return .Err(ServiceKitError.New(.NoHealthyInstance, "no healthy non-ejected endpoint available"))
+		}
+		.Ok(candidates[chosenIdx].Clone())
+	}
+
+	/// Releases an in-flight call on `ep`, resetting failure streak on success or ejecting `ep`
+	/// when consecutive failures reach `ejectAfterFailures`.
+	pub fun Release(self, ep: ServiceEndpoint, success: Bool, nowMs: I64) {
+		let pid = ep.EffectiveId()
+		self.inner.With { st =>
+			let cur = match (*st).states.Get(pid) {
+				.Some(hs) => hs
+				.None => EndpointHealthState{ inFlight: 0; consecutiveFailures: 0; ejectedUntilMs: 0 }
+			}
+			let nextInFlight = if cur.inFlight > 0 {
+				cur.inFlight - 1
+			} else {
+				0
+			}
+			if success {
+				(*st).states.Set(
+					pid,
+					EndpointHealthState{ inFlight: nextInFlight; consecutiveFailures: 0; ejectedUntilMs: 0 },
+				)
+			} else {
+				let fails = cur.consecutiveFailures + 1
+				let ejectUntil = if fails >= (*st).ejectAfterFailures {
+					nowMs + (*st).ejectDurationMs
+				} else {
+					cur.ejectedUntilMs
+				}
+				(*st).states.Set(pid, EndpointHealthState{
+					inFlight: nextInFlight
+					consecutiveFailures: fails
+					ejectedUntilMs: ejectUntil
+				})
+			}
+		}
+	}
+
+	pub fun IsEjected(self, instanceId: String, nowMs: I64) -> Bool {
+		self.inner.With { st =>
+			match (*st).states.Get(instanceId) {
+				.Some(hs) => hs.ejectedUntilMs > nowMs
+				.None => false
+			}
+		}
+	}
+}

@@ -60,12 +60,14 @@ pub struct ServiceKitError {
 }
 
 def ServiceKitError: ToString {
+	@Cold
 	pub fun ToString(self) -> String {
 		"service[" + self.kind.ToString() + "]: " + self.message
 	}
 }
 
 def ServiceKitError {
+	@Cold
 	pub fun New(kind: ServiceKitErrorKind, message: String) -> ServiceKitError {
 		ServiceKitError{ kind: kind; message: message }
 	}
